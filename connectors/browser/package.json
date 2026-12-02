@@ -1,0 +1,10 @@
+{
+  "name": "aimee-listener-browser",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Браузерный коннектор Телемоста / МТС Линк: Playwright → хаб",
+  "dependencies": {
+    "playwright": "^1.49.0",
+    "ws": "^8.18.0"
+  }
+}
