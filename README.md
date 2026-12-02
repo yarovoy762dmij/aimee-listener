@@ -12,8 +12,8 @@
 | Хаб (`hub/`) | Работает на моке | 15 тестов (`tests/`), сквозной прогон через мок |
 | Клиент Deepgram (`hub/asr/deepgram.py`) | Написан по документации | **Против настоящего Deepgram не запускался**: из моей среды он недоступен |
 | Файловый коннектор (`connectors/file_replay.py`) | Работает | Сквозной прогон с двумя участниками через мок и живой Deepgram |
-| Discord-коннектор | Не написан | Ждёт результата spike (`spikes/discord_recv`) |
-| Браузерные воркеры Телемоста и МТС Линк | Не написаны | Ждут результата разведки платформ (`spikes/probe_webrtc_tracks.js`) |
+| Discord-коннектор (`connectors/discord`) | Написан, на живом Discord не гонялся | DAVE включён; приём надо проверить на тестовом сервере |
+| Браузерный коннектор Телемоста / МТС Линк (`connectors/browser`) | Написан, во встречи не входил | Playwright, вход руками; раздельность треков неизвестна |
 | Адаптер в `aimee-gateway` | Не начат | Ждёт согласованных форматов в Aimee |
 
 Тесты подтверждают логику хаба, а не качество распознавания: мок не распознаёт речь и возвращает условный текст.
@@ -57,6 +57,37 @@ python -m connectors.file_replay --room demo --speaker "Вы=ваша_запис
 
 Если с вашего хоста Deepgram недоступен, `--asr-url` можно направить на другой совместимый сервис; запасной локальный провайдер реализуется классом с теми же методами, что в `hub/asr/base.py`.
 
+## Коннекторы площадок
+
+Хаб уже запущен (`python -m hub ...`). Коннектор только достаёт звук и шлёт те же кадры, что `file_replay`.
+
+### Discord
+
+Нужны тестовый сервер, бот с правами View Channels и Connect, VPN если Discord недоступен. Токен не в чат.
+
+```bash
+cd connectors/discord
+npm install
+# скопируйте .env.example в .env, заполните DISCORD_TOKEN, GUILD_ID, VOICE_CHANNEL_ID
+node --env-file=.env connect.js
+```
+
+Бот входит в канал молча (`selfMute`). Код закрытия 4017 значит, что DAVE не поднялся. Имена берутся из Discord (`id_source=platform_user_id`).
+
+### Телемост и МТС Линк
+
+Отдельное окно Chromium, вход во встречу вручную. Микрофон бота: «Блокировать».
+
+```bash
+cd connectors/browser
+npm install
+npx playwright install chromium
+node connect.js --platform telemost --url https://telemost.yandex.ru/j/...
+node connect.js --platform mtslink --url https://...
+```
+
+Если площадка ругается на встроенный Chromium: `set PROBE_CHANNEL=chrome` (PowerShell: `$env:PROBE_CHANNEL="chrome"`). Участники идут как `track:<id>` (`id_source=track_index`): привязки к имени из UI ещё нет. Один входящий трек на всех = серверный микс, хаб это не разделит.
+
 ## Как это устроено
 
 ```
@@ -79,7 +110,7 @@ python -m connectors.file_replay --room demo --speaker "Вы=ваша_запис
 ```
 contract/      схемы audio_frame, transcript, lifecycle и CHANGELOG контракта
 hub/           сервер, потоки участников, VAD, клиент Deepgram, выходы
-connectors/    file_replay (готов); discord и browser появятся по результатам spike
+connectors/    file_replay; discord/; browser/; common/ (кадр и клиент хаба)
 tools/         mock_deepgram — мок для проверок без интернета
 tests/         unittest-тесты хаба
 spikes/        разведочные скрипты: probe_webrtc_tracks.js, discord_recv, deepgram_file_stream.py
