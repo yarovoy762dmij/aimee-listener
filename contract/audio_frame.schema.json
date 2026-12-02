@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "aimee-listener/contract/audio_frame.schema.json",
+  "title": "audio_frame (header)",
+  "description": "Заголовок кадра звука от коннектора к хабу. Сам PCM идёт сразу за заголовком в одном бинарном WebSocket-сообщении: uint32 big-endian (длина заголовка) + JSON-заголовок (UTF-8) + PCM. Черновик контракта проекта, не контракт Aimee.",
+  "type": "object",
+  "required": ["v", "platform", "room_id", "participant", "t_capture_ms", "seq", "audio"],
+  "additionalProperties": false,
+  "properties": {
+    "v": { "const": 1 },
+    "platform": { "enum": ["discord", "telemost", "mtslink", "file"] },
+    "room_id": { "type": "string", "minLength": 1 },
+    "participant": {
+      "type": "object",
+      "required": ["id", "id_source"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": ["string", "null"] },
+        "id_source": {
+          "enum": ["platform_user_id", "display_name", "track_index"],
+          "description": "Насколько можно доверять id/name: platform_user_id достоверен, display_name вводит сам участник, track_index означает, что имя ещё не определено."
+        }
+      }
+    },
+    "t_capture_ms": { "type": "integer", "description": "Абсолютное время захвата первого сэмпла кадра, Unix-время в миллисекундах." },
+    "seq": { "type": "integer", "minimum": 0, "description": "Порядковый номер кадра внутри участника; нужен, чтобы замечать потери." },
+    "audio": {
+      "type": "object",
+      "required": ["encoding", "rate", "channels", "samples"],
+      "additionalProperties": false,
+      "properties": {
+        "encoding": { "const": "pcm_s16le" },
+        "rate": { "const": 16000 },
+        "channels": { "const": 1 },
+        "samples": { "type": "integer", "minimum": 1, "description": "Число сэмплов в кадре; длина PCM в байтах равна samples * 2." }
+      }
+    }
+  }
+}

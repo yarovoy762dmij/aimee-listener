@@ -1,0 +1,9 @@
+[project]
+name = "aimee-listener"
+version = "0.1.0"
+description = "Хаб и коннекторы для бота-слушателя групповых звонков (NW-59)"
+requires-python = ">=3.11"
+dependencies = ["websockets>=14"]
+
+[tool.setuptools]
+packages = ["hub", "hub.asr", "connectors", "tools"]

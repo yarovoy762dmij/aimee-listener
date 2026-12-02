@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "aimee-listener/contract/lifecycle.schema.json",
+  "title": "lifecycle (event)",
+  "description": "Служебные события: состояние бота на платформе, вход и выход участников, состояние ASR. Коннектор присылает их хабу текстовым WebSocket-сообщением (поля v, type, event, platform, room_id, participant, detail); хаб добавляет t_ms и пишет в тот же выходной поток.",
+  "type": "object",
+  "required": ["v", "type", "event", "platform", "room_id", "t_ms"],
+  "additionalProperties": false,
+  "properties": {
+    "v": { "const": 1 },
+    "type": { "const": "lifecycle" },
+    "event": {
+      "enum": [
+        "bot_connecting", "bot_waiting_room", "bot_in_call", "bot_reconnecting", "bot_left", "bot_kicked",
+        "participant_joined", "participant_left", "room_ended",
+        "asr_opened", "asr_closed", "asr_reconnecting", "asr_unavailable"
+      ]
+    },
+    "platform": { "enum": ["discord", "telemost", "mtslink", "file"] },
+    "room_id": { "type": "string" },
+    "participant": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": ["string", "null"] },
+        "id_source": { "enum": ["platform_user_id", "display_name", "track_index"] }
+      }
+    },
+    "t_ms": { "type": "integer", "description": "Время события на хабе, Unix-время в мс." },
+    "detail": { "type": ["object", "string", "null"] }
+  }
+}

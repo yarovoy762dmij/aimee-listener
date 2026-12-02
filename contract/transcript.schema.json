@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "aimee-listener/contract/transcript.schema.json",
+  "title": "transcript (event)",
+  "description": "Событие расшифровки от хаба наружу (строка JSONL или запись Redis Stream).",
+  "type": "object",
+  "required": ["v", "type", "platform", "room_id", "participant", "text", "is_final", "start_ms", "end_ms", "source"],
+  "additionalProperties": false,
+  "properties": {
+    "v": { "const": 1 },
+    "type": { "const": "transcript" },
+    "platform": { "enum": ["discord", "telemost", "mtslink", "file"] },
+    "room_id": { "type": "string" },
+    "participant": {
+      "type": "object",
+      "required": ["id", "id_source"],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": ["string", "null"] },
+        "id_source": { "enum": ["platform_user_id", "display_name", "track_index"] }
+      }
+    },
+    "text": { "type": "string" },
+    "is_final": { "type": "boolean", "description": "true: фрагмент зафиксирован; false: промежуточный результат, будет уточнён." },
+    "speech_final": { "type": "boolean", "description": "Сработало определение конца реплики на стороне ASR." },
+    "start_ms": { "type": "integer", "description": "Абсолютное время начала фрагмента (Unix, мс), восстановленное по t_capture_ms коннектора." },
+    "end_ms": { "type": "integer" },
+    "confidence": { "type": ["number", "null"] },
+    "source": { "type": "string", "description": "Провайдер ASR, например deepgram." },
+    "stream_id": { "type": "string", "description": "Идентификатор соединения с ASR внутри хаба; помогает разбирать переподключения." }
+  }
+}
