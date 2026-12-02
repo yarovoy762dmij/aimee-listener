@@ -3,7 +3,7 @@
 Пример:
   python -m connectors.file_replay --room demo --speaker "Аня=anna.wav" --speaker "Борис=boris.wav"
 
-Файл может быть любым аудио: ffmpeg приведёт его к PCM s16le 16 кГц моно. Каждый --speaker идёт отдельной дорожкой.
+PCM WAV 16 кГц/mono/s16le читается без внешних зависимостей; другой формат ffmpeg приведёт к PCM s16le 16 кГц моно. Каждый --speaker идёт отдельной дорожкой.
 Режим --drop-silence не шлёт кадры тише порога: так ведёт себя Discord, где в тишине пакеты не приходят.
 Это проверяет заполнение пропусков и KeepAlive в хабе.
 """
@@ -15,6 +15,7 @@ import json
 import subprocess
 import sys
 import time
+import wave
 
 from websockets.asyncio.client import connect
 
@@ -26,6 +27,12 @@ FRAME_BYTES = 640
 
 
 def load_pcm(path: str) -> bytes:
+    try:
+        with wave.open(path, "rb") as wav:
+            if wav.getsampwidth() == 2 and wav.getframerate() == 16000 and wav.getnchannels() == 1:
+                return wav.readframes(wav.getnframes())
+    except (wave.Error, OSError):
+        pass
     p = subprocess.run(
         ["ffmpeg", "-v", "error", "-i", path, "-f", "s16le", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", "-"],
         capture_output=True,

@@ -11,7 +11,7 @@
 | Контракт сообщений (`contract/`) | Черновик v1 | Схемы совпадают с кодом по полям; автоматической проверки схем нет |
 | Хаб (`hub/`) | Работает на моке | 15 тестов (`tests/`), сквозной прогон через мок |
 | Клиент Deepgram (`hub/asr/deepgram.py`) | Написан по документации | **Против настоящего Deepgram не запускался**: из моей среды он недоступен |
-| Файловый коннектор (`connectors/file_replay.py`) | Работает | Сквозной прогон с двумя участниками через мок |
+| Файловый коннектор (`connectors/file_replay.py`) | Работает | Сквозной прогон с двумя участниками через мок и живой Deepgram |
 | Discord-коннектор | Не написан | Ждёт результата spike (`spikes/discord_recv`) |
 | Браузерные воркеры Телемоста и МТС Линк | Не написаны | Ждут результата разведки платформ (`spikes/probe_webrtc_tracks.js`) |
 | Адаптер в `aimee-gateway` | Не начат | Ждёт согласованных форматов в Aimee |
@@ -21,12 +21,12 @@
 ## Быстрый старт без ключа и интернета (мок)
 
 ```bash
-pip install websockets                      # единственная зависимость; Python 3.11+
+pip install -e .                            # единственная зависимость; Python 3.11+
 # терминал 1: мок Deepgram
 python tools/mock_deepgram.py --port 8899
 # терминал 2: хаб
 python -m hub --asr-url ws://127.0.0.1:8899/v1/listen --out out/transcripts.jsonl
-# терминал 3: два «участника» из файлов (нужен ffmpeg)
+# терминал 3: два «участника» из файлов
 python -m connectors.file_replay --room demo --speaker "Аня=anna.wav" --speaker "Борис=boris.wav" --speed 4
 ```
 
@@ -35,7 +35,7 @@ python -m connectors.file_replay --room demo --speaker "Аня=anna.wav" --speak
 Тесты:
 
 ```bash
-python -m unittest discover -s tests -v      # около 12 секунд
+python -m unittest discover -s tests -v -b   # около 25 секунд
 ```
 
 ## Запуск с настоящим Deepgram

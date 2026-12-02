@@ -10,8 +10,10 @@ import json
 import math
 import os
 import sys
+import tempfile
 import time
 import unittest
+import wave
 from array import array
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -24,6 +26,7 @@ from hub.sinks import ListSink  # noqa: E402
 from hub.vad import EnergyVad, rms_s16le  # noqa: E402
 from hub.wire import ProtocolError, decode_frame, encode_frame  # noqa: E402
 from tools.mock_deepgram import MockDeepgram  # noqa: E402
+from connectors.file_replay import load_pcm  # noqa: E402
 
 FRAME_MS = 20
 FRAME_SAMPLES = 320
@@ -136,6 +139,17 @@ class Base(unittest.IsolatedAsyncioTestCase):
 
 
 class UnitTests(unittest.TestCase):
+    def test_file_replay_reads_native_pcm_wav_without_ffmpeg(self):
+        pcm = tone(20)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "speaker.wav")
+            with wave.open(path, "wb") as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(16000)
+                wav.writeframes(pcm)
+            self.assertEqual(load_pcm(path), pcm)
+
     def test_wire_roundtrip(self):
         h = header("a", "Аня", 1000, 0)
         pcm = tone(20)
