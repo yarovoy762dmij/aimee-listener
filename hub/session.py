@@ -24,6 +24,37 @@ log = logging.getLogger("hub.session")
 _stream_ids = itertools.count(1)
 
 
+def segment_words_by_speaker(words: list[dict], t0_ms: int = 0) -> list[dict]:
+    """Объединяет соседние слова с одинаковым speaker в последовательные сегменты.
+
+    Несоседние реплики одного говорящего не объединяются.
+    """
+    segments: list[dict] = []
+    for w in words:
+        token = str(w.get("punctuated_word") or w.get("word") or "").strip()
+        if not token:
+            continue
+        speaker = w.get("speaker")
+        start_s = float(w.get("start") or 0.0)
+        end_s = float(w.get("end") or 0.0)
+        start_ms = t0_ms + int(round(start_s * 1000))
+        end_ms = t0_ms + int(round(end_s * 1000))
+        if segments and segments[-1]["speaker"] == speaker:
+            seg = segments[-1]
+            seg["text"] = f"{seg['text']} {token}"
+            seg["end_ms"] = end_ms
+        else:
+            segments.append(
+                {
+                    "speaker": speaker,
+                    "text": token,
+                    "start_ms": start_ms,
+                    "end_ms": end_ms,
+                }
+            )
+    return segments
+
+
 class ParticipantStream:
     def __init__(self, platform: str, room_id: str, participant: dict, cfg: Config, sink, asr_factory: Callable):
         self.platform = platform
@@ -40,6 +71,7 @@ class ParticipantStream:
 
         self.asr = None
         self.stream_id: str | None = None
+        self.diarize_info: dict | None = None
         self.next_t_ms = 0
         self.preroll: list[tuple[int, bytes]] = []
         self.last_send = 0.0
@@ -143,6 +175,7 @@ class ParticipantStream:
     async def _open_stream(self, now: float) -> None:
         t0 = self.preroll[0][0]
         sid = f"s{next(_stream_ids)}"
+        self.diarize_info = None
         session = self.asr_factory(self.cfg, partial(self._on_result, t0=t0, stream_id=sid))
         try:
             await session.open()
@@ -195,8 +228,15 @@ class ParticipantStream:
         s, self.asr = self.asr, None
         if s is not None:
             await s.close()
-            self._lifecycle("asr_closed", detail={"stream_id": self.stream_id})
+            d_info = self.diarize_info or getattr(s, "diarize_info", None)
+            detail = {"stream_id": self.stream_id}
+            if self.cfg.diarize_model:
+                detail["diarize_info"] = d_info
+                if not d_info:
+                    detail["diarize_warning"] = "diarize_info_missing: diarizer did not run"
+            self._lifecycle("asr_closed", detail=detail)
         self.preroll = []
+        self.diarize_info = None
 
     async def _housekeeping(self, now: float) -> None:
         self._last_hk = now
@@ -222,24 +262,37 @@ class ParticipantStream:
             return
         if not r.is_final and not self.cfg.interim:
             return
+        if r.diarize_info:
+            self.diarize_info = r.diarize_info
+        elif getattr(self.asr, "diarize_info", None):
+            self.diarize_info = getattr(self.asr, "diarize_info", None)
         start_ms = t0 + int(round(r.start_s * 1000))
-        self.sink.emit(
-            {
-                "v": 1,
-                "type": "transcript",
-                "platform": self.platform,
-                "room_id": self.room_id,
-                "participant": self.participant,
-                "text": r.text,
-                "is_final": r.is_final,
-                "speech_final": r.speech_final,
-                "start_ms": start_ms,
-                "end_ms": start_ms + int(round(r.duration_s * 1000)),
-                "confidence": r.confidence,
-                "source": "deepgram",
-                "stream_id": stream_id,
-            }
-        )
+        event = {
+            "v": 1,
+            "type": "transcript",
+            "platform": self.platform,
+            "room_id": self.room_id,
+            "participant": self.participant,
+            "text": r.text,
+            "is_final": r.is_final,
+            "speech_final": r.speech_final,
+            "start_ms": start_ms,
+            "end_ms": start_ms + int(round(r.duration_s * 1000)),
+            "confidence": r.confidence,
+            "source": "deepgram",
+            "stream_id": stream_id,
+        }
+        if r.words and (self.cfg.diarize_model is not None or any(w.get("speaker") is not None for w in r.words)):
+            event["words"] = r.words
+            segments = segment_words_by_speaker(r.words, t0_ms=t0)
+            if segments:
+                event["segments"] = segments
+        if self.cfg.diarize_model:
+            d_info = self.diarize_info or r.diarize_info or getattr(self.asr, "diarize_info", None)
+            event["diarize_info"] = d_info
+            if not d_info:
+                event["diarize_warning"] = "diarize_info_missing: diarizer did not run"
+        self.sink.emit(event)
         self.stats["transcripts" if r.is_final else "interims"] += 1
 
     def _lifecycle(self, event: str, detail=None) -> None:

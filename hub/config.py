@@ -27,6 +27,7 @@ class Config:
     language: str = "ru"
     interim: bool = False                 # писать промежуточные результаты в выход
     endpointing_ms: int = 300
+    diarize_model: str | None = None      # например "latest" для потоковой диаризации
     asr_extra: dict = field(default_factory=dict)  # дополнительные query-параметры
     open_timeout_s: float = 10.0
     finalize_timeout_s: float = 1.5
@@ -64,6 +65,7 @@ class Config:
         c.model = _env("DEEPGRAM_MODEL", c.model)
         c.language = _env("DEEPGRAM_LANGUAGE", c.language)
         c.interim = _env("LISTENER_INTERIM", c.interim, bool)
+        c.diarize_model = _env("DEEPGRAM_DIARIZE_MODEL", c.diarize_model)
         c.policy = _env("LISTENER_POLICY", c.policy)
         c.out_path = _env("LISTENER_OUT", c.out_path)
         return c
@@ -75,6 +77,8 @@ class Config:
             raise ValueError("keepalive_s должен быть меньше 10 с: иначе Deepgram закроет соединение (NET-0001)")
         if self.asr_url.startswith("wss://api.deepgram.com") and not self.asr_key:
             raise ValueError("Не задан DEEPGRAM_API_KEY (ключ только в переменной окружения)")
+        if self.diarize_model and "diarize" in self.asr_extra:
+            raise ValueError("Нельзя задавать одновременно diarize и diarize_model")
 
 
 assert {f.name for f in fields(Config)}  # защита от случайной поломки dataclass

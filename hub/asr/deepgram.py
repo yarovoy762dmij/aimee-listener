@@ -31,6 +31,8 @@ class DeepgramSession:
         self.closed = asyncio.Event()
         self.close_code: int | None = None
         self.error: dict | None = None
+        self.metadata: dict | None = None
+        self.diarize_info: dict | None = None
         self._finalized = asyncio.Event()
         self._recv_task: asyncio.Task | None = None
 
@@ -46,6 +48,8 @@ class DeepgramSession:
             "smart_format": "true",
             "endpointing": self.cfg.endpointing_ms,
         }
+        if self.cfg.diarize_model:
+            q["diarize_model"] = self.cfg.diarize_model
         q.update(self.cfg.asr_extra)
         sep = "&" if "?" in self.cfg.asr_url else "?"
         return f"{self.cfg.asr_url}{sep}{urlencode(q)}"
@@ -81,6 +85,8 @@ class DeepgramSession:
                 t = data.get("type")
                 if t == "Results":
                     self._handle_results(data)
+                elif t == "Metadata":
+                    self._handle_metadata(data)
                 elif t == "Error" or "err_code" in data:
                     self.error = data
                     log.warning("ASR прислал ошибку: %s", data.get("err_code") or data.get("description"))
@@ -92,9 +98,43 @@ class DeepgramSession:
             self.closed.set()
             self._finalized.set()
 
+    def _extract_diarize_info(self, data: dict) -> dict | None:
+        info = data.get("diarize_info")
+        if not info and isinstance(data.get("metadata"), dict):
+            info = data["metadata"].get("diarize_info")
+        if isinstance(info, dict) and "model_uuid" in info and "arch" in info:
+            return {"model_uuid": str(info["model_uuid"]), "arch": str(info["arch"])}
+        return None
+
+    def _handle_metadata(self, data: dict) -> None:
+        self.metadata = data
+        di = self._extract_diarize_info(data)
+        if di:
+            self.diarize_info = di
+
     def _handle_results(self, data: dict) -> None:
+        di = self._extract_diarize_info(data)
+        if di:
+            self.diarize_info = di
         alts = (data.get("channel") or {}).get("alternatives") or [{}]
         alt = alts[0]
+        raw_words = alt.get("words")
+        words: list[dict] | None = None
+        if isinstance(raw_words, list) and raw_words:
+            words = []
+            for w in raw_words:
+                if not isinstance(w, dict):
+                    continue
+                item = {
+                    "word": w.get("word", ""),
+                    "start": float(w.get("start") or 0.0),
+                    "end": float(w.get("end") or 0.0),
+                    "confidence": w.get("confidence"),
+                    "speaker": w.get("speaker"),
+                }
+                if w.get("punctuated_word") is not None:
+                    item["punctuated_word"] = w["punctuated_word"]
+                words.append(item)
         res = AsrResult(
             text=(alt.get("transcript") or "").strip(),
             is_final=bool(data.get("is_final")),
@@ -103,6 +143,8 @@ class DeepgramSession:
             duration_s=float(data.get("duration") or 0.0),
             confidence=alt.get("confidence"),
             from_finalize=bool(data.get("from_finalize")),
+            words=words,
+            diarize_info=self.diarize_info,
         )
         try:
             self.on_result(res)

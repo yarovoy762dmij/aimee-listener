@@ -44,6 +44,7 @@ def main() -> None:
     ap.add_argument("--asr-url")
     ap.add_argument("--model")
     ap.add_argument("--language")
+    ap.add_argument("--diarize-model", help="модель диаризации Deepgram (например latest)")
     ap.add_argument("--interim", action="store_true")
     ap.add_argument("--quiet", action="store_true", help="не печатать реплики в консоль")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -53,6 +54,8 @@ def main() -> None:
             setattr(cfg, name, getattr(a, name))
     if a.asr_url:
         cfg.asr_url = a.asr_url
+    if a.diarize_model is not None:
+        cfg.diarize_model = a.diarize_model or None
     if a.out is not None:
         cfg.out_path = a.out or None
     if a.interim:
