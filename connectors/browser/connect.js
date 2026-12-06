@@ -10,6 +10,7 @@
 //   PROBE_CHANNEL=chrome node connect.js ...   # если встроенный Chromium площадка не пускает
 const { chromium } = require("playwright");
 const { HubClient } = require("../common/hub_client");
+const mtsLinkConnector = require("./mtslink/init");
 
 function arg(name, def) {
   const i = process.argv.indexOf(`--${name}`);
@@ -112,6 +113,7 @@ const INIT = () => {
 };
 
 async function main() {
+  const pageInit = platform === "mtslink" ? mtsLinkConnector.init : INIT;
   const hub = new HubClient({ url: hubUrl, platform, roomId });
   await hub.connect();
   hub.status("bot_connecting");
@@ -138,20 +140,26 @@ async function main() {
     console.log("входящий аудиотрек:", trackId);
   });
 
-  await page.exposeFunction("__onPcm", (trackId, samples) => {
+  await page.exposeFunction("__onPcm", (trackId, samples, tCaptureMs) => {
     const pcm = Buffer.alloc(samples.length * 2);
     for (let i = 0; i < samples.length; i++) pcm.writeInt16LE(samples[i], i * 2);
-    hub.sendPcm(
-      { id: `track:${trackId}`, name: `дорожка ${trackId.slice(0, 8)}`, id_source: "track_index" },
-      pcm,
-    );
+    const participant = {
+      id: `track:${trackId}`,
+      name: `дорожка ${trackId.slice(0, 8)}`,
+      id_source: "track_index",
+    };
+    if (Number.isFinite(tCaptureMs)) {
+      hub.sendPcm(participant, pcm, tCaptureMs);
+    } else {
+      hub.sendPcm(participant, pcm);
+    }
   });
 
   await page.exposeFunction("__onStats", (record) => {
     console.log("статистика трека:", JSON.stringify(record));
   });
 
-  await page.addInitScript(INIT);
+  await page.addInitScript(pageInit);
   await page.goto(url);
   console.log("Войдите во встречу в открытом окне. Микрофон бота: «Блокировать». Ctrl+C — выход.\n");
 
