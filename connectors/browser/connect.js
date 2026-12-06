@@ -32,9 +32,53 @@ const INIT = () => {
   window.RTCPeerConnection = function (...a) {
     const pc = new Orig(...a);
     window.__pcs.push(pc);
+    pc.__statsIntervals = new Map();
     pc.addEventListener("track", async (ev) => {
       if (ev.track.kind !== "audio") return;
       const id = ev.track.id;
+      const receiver = ev.receiver;
+      const transceiver = ev.transceiver;
+
+      // --- диагностика трека ---
+      console.log("трек:", {
+        id: id,
+        kind: ev.track.kind,
+        readyState: ev.track.readyState,
+        muted: ev.track.muted,
+        enabled: ev.track.enabled,
+        mid: transceiver ? transceiver.mid : null,
+      });
+
+      // опрос статистики приёмника раз в ~1 секунду
+      if (receiver && typeof receiver.getStats === "function") {
+        const intervalId = setInterval(async () => {
+          try {
+            const stats = await receiver.getStats();
+            stats.forEach((r) => {
+              if (r.type === "inbound-rtp") {
+                const record = {
+                  trackId: id,
+                  trackIdentifier: r.trackIdentifier,
+                  mid: r.mid,
+                  ssrc: r.ssrc,
+                  bytesReceived: r.bytesReceived,
+                  packetsReceived: r.packetsReceived,
+                  totalAudioEnergy: r.totalAudioEnergy,
+                  totalSamplesDuration: r.totalSamplesDuration,
+                };
+                if (typeof window.__onStats === "function") {
+                  window.__onStats(record);
+                }
+              }
+            });
+          } catch (e) {
+            console.log("getStats ошибка для трека", id, String(e));
+          }
+        }, 1000);
+        pc.__statsIntervals.set(id, intervalId);
+      }
+      // --- конец диагностики ---
+
       const ac = new AudioContext({ sampleRate: 48000 });
       const code =
         "class P extends AudioWorkletProcessor{constructor(){super();this.acc=[]}process(i){const c=i[0]&&i[0][0];if(!c)return true;for(let k=0;k+2<c.length;k+=3){const v=(c[k]+c[k+1]+c[k+2])/3;this.acc.push(Math.max(-1,Math.min(1,v)));if(this.acc.length>=320){const f=this.acc.splice(0,320);const i16=new Int16Array(320);for(let j=0;j<320;j++)i16[j]=f[j]*32767;this.port.postMessage(i16)}}return true}}registerProcessor('cap',P);";
@@ -53,6 +97,15 @@ const INIT = () => {
       await ac.resume();
       if (typeof window.__onTrack === "function") window.__onTrack(id);
     });
+
+    // очистка таймеров статистики при закрытии PeerConnection
+    pc.addEventListener("connectionstatechange", () => {
+      if (pc.connectionState === "closed" || pc.connectionState === "failed") {
+        pc.__statsIntervals.forEach((intervalId) => clearInterval(intervalId));
+        pc.__statsIntervals.clear();
+      }
+    });
+
     return pc;
   };
   window.RTCPeerConnection.prototype = Orig.prototype;
@@ -92,6 +145,10 @@ async function main() {
       { id: `track:${trackId}`, name: `дорожка ${trackId.slice(0, 8)}`, id_source: "track_index" },
       pcm,
     );
+  });
+
+  await page.exposeFunction("__onStats", (record) => {
+    console.log("статистика трека:", JSON.stringify(record));
   });
 
   await page.addInitScript(INIT);
