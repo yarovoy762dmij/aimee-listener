@@ -153,7 +153,6 @@ async function main() {
 
   await page.addInitScript(INIT);
   await page.goto(url);
-  hub.status("bot_waiting_room");
   console.log("Войдите во встречу в открытом окне. Микрофон бота: «Блокировать». Ctrl+C — выход.\n");
 
   const shutdown = async () => {
