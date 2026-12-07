@@ -17,7 +17,7 @@ import websockets
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 
-from ..config import Config
+from ..config import Config, merge_asr_query_params
 from .base import AsrError, AsrResult, FatalAsrError, OnResult
 
 log = logging.getLogger("hub.asr.deepgram")
@@ -48,9 +48,7 @@ class DeepgramSession:
             "smart_format": "true",
             "endpointing": self.cfg.endpointing_ms,
         }
-        if self.cfg.diarize_model:
-            q["diarize_model"] = self.cfg.diarize_model
-        q.update(self.cfg.asr_extra)
+        q = merge_asr_query_params(q, self.cfg.diarize_model, self.cfg.asr_extra)
         sep = "&" if "?" in self.cfg.asr_url else "?"
         return f"{self.cfg.asr_url}{sep}{urlencode(q)}"
 

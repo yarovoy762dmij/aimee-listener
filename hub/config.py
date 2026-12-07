@@ -5,6 +5,29 @@ import os
 from dataclasses import dataclass, field, fields
 
 
+def merge_asr_query_params(params: dict, diarize_model: str | None, asr_extra: dict) -> dict:
+    merged = dict(params)
+    if diarize_model:
+        merged["diarize_model"] = diarize_model
+    if (
+        "diarize_model" in merged
+        and "diarize_model" in asr_extra
+        and merged["diarize_model"] != asr_extra["diarize_model"]
+    ):
+        raise ValueError(
+            "Конфликтующие значения diarize_model в Config и asr_extra"
+        )
+    merged.update(asr_extra)
+    if "diarize" in merged and "diarize_model" in merged:
+        raise ValueError("Нельзя задавать одновременно diarize и diarize_model")
+    if "diarize_model" in merged and merged["diarize_model"] not in ("latest", "v1"):
+        raise ValueError(
+            "diarize_model должен быть 'latest' или 'v1', "
+            f"получено {merged['diarize_model']!r}"
+        )
+    return merged
+
+
 def _env(name: str, default, cast=str):
     raw = os.environ.get(name)
     if raw is None or raw == "":
@@ -77,8 +100,7 @@ class Config:
             raise ValueError("keepalive_s должен быть меньше 10 с: иначе Deepgram закроет соединение (NET-0001)")
         if self.asr_url.startswith("wss://api.deepgram.com") and not self.asr_key:
             raise ValueError("Не задан DEEPGRAM_API_KEY (ключ только в переменной окружения)")
-        if self.diarize_model and "diarize" in self.asr_extra:
-            raise ValueError("Нельзя задавать одновременно diarize и diarize_model")
+        merge_asr_query_params({}, self.diarize_model, self.asr_extra)
 
 
 assert {f.name for f in fields(Config)}  # защита от случайной поломки dataclass
