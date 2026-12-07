@@ -40,6 +40,14 @@ function init() {
         console.error("MTS AudioContext cleanup failed", error);
       }
     }
+    if (pipeline.joined) {
+      pipeline.joined = false;
+      try {
+        await window.__onTrackEnded(pipeline.trackId);
+      } catch (error) {
+        console.error("MTS participant leave notification failed", error);
+      }
+    }
   }
 
   async function handleTrack(track) {
@@ -48,6 +56,7 @@ function init() {
     const pipeline = {
       trackId: track.id,
       active: true,
+      joined: false,
       audioContext: null,
       source: null,
       processor: null,
@@ -136,6 +145,7 @@ function init() {
         throw new Error(`AudioContext state is ${pipeline.audioContext.state}, expected running`);
       }
 
+      pipeline.joined = true;
       window.__onTrack(track.id);
     } catch (error) {
       console.error("MTS audio capture initialization failed", error);

@@ -103,6 +103,12 @@ class Client:
                                        "participant": {"id": pid, "name": name, "id_source": "display_name"}}))
         await asyncio.wait_for(fut, timeout)
 
+    async def room_end(self, timeout=8.0):
+        fut = asyncio.get_running_loop().create_future()
+        self.acks["r1"] = fut
+        await self.ws.send(json.dumps({"v": 1, "type": "room_ended", "platform": "file", "room_id": "r1"}))
+        await asyncio.wait_for(fut, timeout)
+
 
 class Base(unittest.IsolatedAsyncioTestCase):
     mock_kwargs: dict = {}
@@ -332,6 +338,60 @@ class Resilience(Base):
             await asyncio.sleep(0.1)
         self.assertEqual(len(self.lifecycle("participant_left", "file:a")), 1)
         self.assertEqual(self.hub.streams, {})
+
+
+class LifecycleTests(Base):
+    cfg_kwargs = {"policy": "always"}
+
+    async def test_joined_without_audio_then_left_does_not_open_asr(self):
+        c = await self.client()
+        await c.ws.send(json.dumps({
+            "v": 1, "type": "participant_joined", "platform": "file", "room_id": "r1",
+            "participant": {"id": "file:empty", "name": "Пустой", "id_source": "display_name"},
+        }))
+        await asyncio.sleep(0.05)
+
+        self.assertIn(("file", "r1", "file:empty"), self.hub.streams)
+        self.assertEqual(self.mock.connections, [])
+        await c.leave("file:empty", "Пустой")
+
+        self.assertNotIn(("file", "r1", "file:empty"), self.hub.streams)
+        self.assertEqual(self.mock.connections, [])
+        self.assertEqual(len(self.lifecycle("participant_left", "file:empty")), 1)
+
+    async def test_room_ended_closes_all_active_asr_sessions(self):
+        c = await self.client()
+        base = int(time.time() * 1000)
+        await asyncio.gather(
+            c.feed("file:a", "А", [("pcm", tone(500))], base, speed=2.0),
+            c.feed("file:b", "Б", [("pcm", tone(500, 500))], base + 500, speed=2.0),
+        )
+        self.assertEqual(len(self.mock.connections), 2)
+
+        await c.room_end()
+
+        self.assertEqual(self.hub.streams, {})
+        self.assertTrue(all(connection.close_stream for connection in self.mock.connections))
+        self.assertEqual(len(self.lifecycle("room_ended")), 1)
+
+    async def test_hub_stop_closes_active_asr_session(self):
+        c = await self.client()
+        await c.feed("file:a", "А", [("pcm", tone(500))], int(time.time() * 1000), speed=2.0)
+        self.assertEqual(len(self.mock.connections), 1)
+
+        await self.hub.stop()
+
+        self.assertEqual(self.hub.streams, {})
+        self.assertTrue(self.mock.connections[0].close_stream)
+
+    async def test_always_opens_and_closes_asr_for_silent_audio_track(self):
+        c = await self.client()
+        await c.feed("file:silent", "Тихий", [("pcm", silence(20))], int(time.time() * 1000))
+        await c.leave("file:silent", "Тихий")
+
+        self.assertEqual(len(self.mock.connections), 1)
+        self.assertTrue(self.mock.connections[0].close_stream)
+        self.assertEqual(len(self.lifecycle("asr_opened", "file:silent")), 1)
 
 
 class FatalAuth(Base):
