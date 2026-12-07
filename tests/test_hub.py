@@ -15,6 +15,9 @@ import time
 import unittest
 import wave
 from array import array
+from unittest.mock import patch
+
+from jsonschema import Draft202012Validator
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -367,6 +370,33 @@ class Protocol(Base):
 
 
 class DiarizationUnitTests(unittest.TestCase):
+    def test_from_env_accepts_supported_models(self):
+        for model in ("latest", "v1"):
+            with self.subTest(model=model), patch.dict(os.environ, {"DEEPGRAM_DIARIZE_MODEL": model}):
+                self.assertEqual(Config.from_env().diarize_model, model)
+
+    def test_from_env_disables_diarization_for_empty_value(self):
+        with patch.dict(os.environ, {"DEEPGRAM_DIARIZE_MODEL": ""}):
+            self.assertIsNone(Config.from_env().diarize_model)
+
+    def test_supported_diarize_models_and_rejects_unsupported_model(self):
+        for model in ("latest", "v1"):
+            with self.subTest(model=model):
+                cfg = Config(asr_url="ws://localhost/v1/listen", asr_key="k", diarize_model=model)
+                cfg.validate()
+                query = parse_qs(urlparse(DeepgramSession(cfg, lambda r: None)._url()).query)
+                self.assertEqual(query["diarize_model"], [model])
+
+        for cfg in (
+            Config(asr_url="ws://localhost/v1/listen", asr_key="k", diarize_model="v2"),
+            Config(asr_url="ws://localhost/v1/listen", asr_key="k", asr_extra={"diarize_model": "v2"}),
+        ):
+            with self.subTest(cfg=cfg):
+                with self.assertRaisesRegex(ValueError, "diarize_model"):
+                    cfg.validate()
+                with self.assertRaisesRegex(ValueError, "diarize_model"):
+                    DeepgramSession(cfg, lambda r: None)._url()
+
     def test_deepgram_url_with_and_without_diarize_model(self):
         cfg_off = Config(asr_key="k")
         url_off = DeepgramSession(cfg_off, lambda r: None)._url()
@@ -380,9 +410,32 @@ class DiarizationUnitTests(unittest.TestCase):
         self.assertEqual(q_on["diarize_model"], ["latest"])
         self.assertNotIn("diarize", q_on)
 
-        cfg_both = Config(asr_key="k", diarize_model="latest", asr_extra={"diarize": "true"})
-        with self.assertRaises(ValueError):
-            cfg_both.validate()
+    def test_query_validation_rejects_both_conflict_sources_and_model_override(self):
+        conflicting_configs = (
+            Config(
+                asr_url="ws://localhost/v1/listen",
+                asr_key="k",
+                diarize_model="latest",
+                asr_extra={"diarize": "true"},
+            ),
+            Config(
+                asr_url="ws://localhost/v1/listen",
+                asr_key="k",
+                asr_extra={"diarize": "true", "diarize_model": "latest"},
+            ),
+            Config(
+                asr_url="ws://localhost/v1/listen",
+                asr_key="k",
+                diarize_model="latest",
+                asr_extra={"diarize_model": "v1"},
+            ),
+        )
+        for cfg in conflicting_configs:
+            with self.subTest(cfg=cfg):
+                with self.assertRaisesRegex(ValueError, "diarize"):
+                    cfg.validate()
+                with self.assertRaisesRegex(ValueError, "diarize"):
+                    DeepgramSession(cfg, lambda r: None)._url()
 
     def test_handle_results_with_multiple_speakers_and_without_speaker(self):
         results = []
@@ -453,7 +506,21 @@ class DiarizationUnitTests(unittest.TestCase):
 
 
 class DiarizationIntegration(Base):
-    cfg_kwargs = {"diarize_model": "latest"}
+    cfg_kwargs = {"diarize_model": "latest", "interim": True}
+    mock_kwargs = {"segment_s": 3.0}
+
+    def validate_transcripts(self, events):
+        schema_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "contract",
+            "transcript.schema.json",
+        )
+        with open(schema_path, encoding="utf-8") as schema_file:
+            schema = json.load(schema_file)
+        Draft202012Validator.check_schema(schema)
+        validator = Draft202012Validator(schema)
+        for event in events:
+            validator.validate(event)
 
     async def test_diarization_preserves_words_segments_and_participant_id_in_jsonl(self):
         c = await self.client()
@@ -475,15 +542,19 @@ class DiarizationIntegration(Base):
         self.assertEqual(self.mock.connections[0].query.get("diarize_model"), "latest")
         ts = [e for e in lines if e["type"] == "transcript"]
         self.assertGreaterEqual(len(ts), 1)
+        self.assertTrue(any(not ev["is_final"] for ev in ts), "есть interim результат")
+        self.assertTrue(any(ev["is_final"] for ev in ts), "есть final результат")
         for ev in ts:
             self.assertEqual(ev["participant"]["id"], "telemost:track_0")
             self.assertIn("words", ev)
             self.assertIn("segments", ev)
+            self.assertTrue(all(w["speaker"] in (0, 1) for w in ev["words"]))
             self.assertGreaterEqual(len(ev["segments"]), 2)
             self.assertNotEqual(ev["segments"][0]["speaker"], ev["segments"][1]["speaker"])
             self.assertEqual(ev.get("diarize_info"), {"model_uuid": "mock-diarizer-uuid-v1", "arch": "v1"})
             for w in ev["words"]:
                 self.assertEqual({"word", "start", "end", "confidence", "speaker"} <= set(w), True)
+        self.validate_transcripts(ts)
 
         closed = [e for e in lines if e["type"] == "lifecycle" and e["event"] == "asr_closed"]
         self.assertEqual(len(closed), 1)
@@ -501,6 +572,7 @@ class DiarizationIntegration(Base):
         for ev in ts:
             self.assertIsNone(ev.get("diarize_info"))
             self.assertEqual(ev.get("diarize_warning"), "diarize_info_missing: diarizer did not run")
+        self.validate_transcripts(ts)
 
         closed = self.lifecycle("asr_closed", "telemost:track_0")
         self.assertEqual(len(closed), 1)
