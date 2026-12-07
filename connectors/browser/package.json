@@ -4,7 +4,6 @@
   "version": "0.1.0",
   "description": "Браузерный коннектор Телемоста / МТС Линк: Playwright → хаб",
   "dependencies": {
-    "playwright": "^1.49.0",
-    "ws": "^8.18.0"
+    "playwright": "^1.65.2"
   }
 }

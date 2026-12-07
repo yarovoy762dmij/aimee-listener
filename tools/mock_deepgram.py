@@ -39,12 +39,13 @@ class ConnStats:
 
 
 class MockDeepgram:
-    def __init__(self, idle_timeout: float = 10.0, segment_s: float = 2.0, drop_after_bytes: int | None = None, require_key: str | None = None):
+    def __init__(self, idle_timeout: float = 10.0, segment_s: float = 2.0, drop_after_bytes: int | None = None, require_key: str | None = None, simulate_missing_diarizer: bool = False):
         self.idle_timeout = idle_timeout
         self.segment_s = segment_s
         self.drop_after_bytes = drop_after_bytes   # один раз оборвать первое соединение, набравшее столько байт
         self._dropped_once = False
         self.require_key = require_key
+        self.simulate_missing_diarizer = simulate_missing_diarizer
         self.connections: list[ConnStats] = []
         self._server = None
         self.port: int | None = None
@@ -67,6 +68,7 @@ class MockDeepgram:
         st = ConnStats(query=q, auth=ws.request.headers.get("Authorization"))
         self.connections.append(st)
         interim = q.get("interim_results") == "true"
+        diarize = bool(q.get("diarize_model") or q.get("diarize") == "true")
 
         received_s = 0.0      # сколько секунд звука принято
         seg_start = 0.0       # начало текущего сегмента
@@ -79,20 +81,31 @@ class MockDeepgram:
                 seg_no += 1
                 st.finals_sent += 1
             text = f"[mock] сегмент {seg_no if final else seg_no + 1}"
-            await ws.send(
-                json.dumps(
-                    {
-                        "type": "Results",
-                        "channel_index": [0, 1],
-                        "duration": round(dur, 3),
-                        "start": round(start, 3),
-                        "is_final": final,
-                        "speech_final": speech_final,
-                        "from_finalize": from_finalize,
-                        "channel": {"alternatives": [{"transcript": text, "confidence": 0.9, "words": []}]},
-                    }
-                )
-            )
+            words = []
+            if diarize:
+                half = round(dur / 2, 3)
+                spk_a = (seg_no - 1) % 2 if final else seg_no % 2
+                spk_b = (spk_a + 1) % 2
+                words = [
+                    {"word": "[mock]", "start": round(start, 3), "end": round(start + half * 0.5, 3), "confidence": 0.9, "speaker": spk_a},
+                    {"word": "сегмент", "start": round(start + half * 0.5, 3), "end": round(start + half, 3), "confidence": 0.9, "speaker": spk_a},
+                    {"word": str(seg_no if final else seg_no + 1), "start": round(start + half, 3), "end": round(start + dur, 3), "confidence": 0.9, "speaker": spk_b},
+                ]
+            res_obj = {
+                "type": "Results",
+                "channel_index": [0, 1],
+                "duration": round(dur, 3),
+                "start": round(start, 3),
+                "is_final": final,
+                "speech_final": speech_final,
+                "from_finalize": from_finalize,
+                "channel": {"alternatives": [{"transcript": text, "confidence": 0.9, "words": words}]},
+            }
+            if diarize and not self.simulate_missing_diarizer:
+                res_obj["metadata"] = {
+                    "diarize_info": {"model_uuid": "mock-diarizer-uuid-v1", "arch": "v1"}
+                }
+            await ws.send(json.dumps(res_obj))
 
         try:
             while True:
@@ -140,7 +153,10 @@ class MockDeepgram:
                 elif cmd == "CloseStream":
                     st.close_stream = True
                     st.ended_by = "close_stream"
-                    await ws.send(json.dumps({"type": "Metadata", "request_id": "mock"}))
+                    meta_msg = {"type": "Metadata", "request_id": "mock"}
+                    if diarize and not self.simulate_missing_diarizer:
+                        meta_msg["diarize_info"] = {"model_uuid": "mock-diarizer-uuid-v1", "arch": "v1"}
+                    await ws.send(json.dumps(meta_msg))
                     await ws.close(1000)
                     return
         except ConnectionClosed:

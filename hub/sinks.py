@@ -35,8 +35,16 @@ class ConsoleSink:
                 return
             p = event["participant"]
             name = p.get("name") or p["id"]
-            t = time.strftime("%H:%M:%S", time.localtime(event["start_ms"] / 1000))
-            print(f"[{t}] {name}: {event['text']}", file=self._s, flush=True)
+            segments = event.get("segments") or []
+            if segments and any(s.get("speaker") is not None for s in segments):
+                for seg in segments:
+                    t = time.strftime("%H:%M:%S", time.localtime(seg["start_ms"] / 1000))
+                    spk = seg.get("speaker")
+                    tag = f" [speaker {spk}]" if spk is not None else ""
+                    print(f"[{t}] {name}{tag}: {seg['text']}", file=self._s, flush=True)
+            else:
+                t = time.strftime("%H:%M:%S", time.localtime(event["start_ms"] / 1000))
+                print(f"[{t}] {name}: {event['text']}", file=self._s, flush=True)
         elif event.get("type") == "lifecycle":
             p = event.get("participant") or {}
             who = f" {p.get('name') or p.get('id')}" if p else ""

@@ -27,6 +27,48 @@
     "end_ms": { "type": "integer" },
     "confidence": { "type": ["number", "null"] },
     "source": { "type": "string", "description": "Провайдер ASR, например deepgram." },
-    "stream_id": { "type": "string", "description": "Идентификатор соединения с ASR внутри хаба; помогает разбирать переподключения." }
+    "stream_id": { "type": "string", "description": "Идентификатор соединения с ASR внутри хаба; помогает разбирать переподключения." },
+    "words": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["word", "start", "end", "confidence", "speaker"],
+        "additionalProperties": false,
+        "properties": {
+          "word": { "type": "string" },
+          "start": { "type": "number" },
+          "end": { "type": "number" },
+          "confidence": { "type": ["number", "null"] },
+          "speaker": { "type": ["integer", "null"] },
+          "punctuated_word": { "type": "string" }
+        }
+      }
+    },
+    "segments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["speaker", "text", "start_ms", "end_ms"],
+        "additionalProperties": false,
+        "properties": {
+          "speaker": { "type": ["integer", "null"] },
+          "text": { "type": "string" },
+          "start_ms": { "type": "integer" },
+          "end_ms": { "type": "integer" }
+        }
+      }
+    },
+    "diarize_info": {
+      "type": ["object", "null"],
+      "required": ["model_uuid", "arch"],
+      "additionalProperties": false,
+      "properties": {
+        "model_uuid": { "type": "string" },
+        "arch": { "type": "string" }
+      }
+    },
+    "diarize_warning": {
+      "const": "diarize_info_missing: diarizer did not run"
+    }
   }
 }

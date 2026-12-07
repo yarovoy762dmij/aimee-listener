@@ -15,14 +15,21 @@ import time
 import unittest
 import wave
 from array import array
+from unittest.mock import patch
+
+from jsonschema import Draft202012Validator
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from urllib.parse import parse_qs, urlparse
+
 from websockets.asyncio.client import connect  # noqa: E402
 
+from hub.asr.deepgram import DeepgramSession  # noqa: E402
 from hub.config import Config  # noqa: E402
 from hub.server import Hub  # noqa: E402
-from hub.sinks import ListSink  # noqa: E402
+from hub.session import segment_words_by_speaker  # noqa: E402
+from hub.sinks import JsonlSink, ListSink  # noqa: E402
 from hub.vad import EnergyVad, rms_s16le  # noqa: E402
 from hub.wire import ProtocolError, decode_frame, encode_frame  # noqa: E402
 from tools.mock_deepgram import MockDeepgram  # noqa: E402
@@ -94,6 +101,12 @@ class Client:
         self.acks[pid] = fut
         await self.ws.send(json.dumps({"v": 1, "type": "participant_left", "platform": "file", "room_id": "r1",
                                        "participant": {"id": pid, "name": name, "id_source": "display_name"}}))
+        await asyncio.wait_for(fut, timeout)
+
+    async def room_end(self, timeout=8.0):
+        fut = asyncio.get_running_loop().create_future()
+        self.acks["r1"] = fut
+        await self.ws.send(json.dumps({"v": 1, "type": "room_ended", "platform": "file", "room_id": "r1"}))
         await asyncio.wait_for(fut, timeout)
 
 
@@ -327,6 +340,60 @@ class Resilience(Base):
         self.assertEqual(self.hub.streams, {})
 
 
+class LifecycleTests(Base):
+    cfg_kwargs = {"policy": "always"}
+
+    async def test_joined_without_audio_then_left_does_not_open_asr(self):
+        c = await self.client()
+        await c.ws.send(json.dumps({
+            "v": 1, "type": "participant_joined", "platform": "file", "room_id": "r1",
+            "participant": {"id": "file:empty", "name": "Пустой", "id_source": "display_name"},
+        }))
+        await asyncio.sleep(0.05)
+
+        self.assertIn(("file", "r1", "file:empty"), self.hub.streams)
+        self.assertEqual(self.mock.connections, [])
+        await c.leave("file:empty", "Пустой")
+
+        self.assertNotIn(("file", "r1", "file:empty"), self.hub.streams)
+        self.assertEqual(self.mock.connections, [])
+        self.assertEqual(len(self.lifecycle("participant_left", "file:empty")), 1)
+
+    async def test_room_ended_closes_all_active_asr_sessions(self):
+        c = await self.client()
+        base = int(time.time() * 1000)
+        await asyncio.gather(
+            c.feed("file:a", "А", [("pcm", tone(500))], base, speed=2.0),
+            c.feed("file:b", "Б", [("pcm", tone(500, 500))], base + 500, speed=2.0),
+        )
+        self.assertEqual(len(self.mock.connections), 2)
+
+        await c.room_end()
+
+        self.assertEqual(self.hub.streams, {})
+        self.assertTrue(all(connection.close_stream for connection in self.mock.connections))
+        self.assertEqual(len(self.lifecycle("room_ended")), 1)
+
+    async def test_hub_stop_closes_active_asr_session(self):
+        c = await self.client()
+        await c.feed("file:a", "А", [("pcm", tone(500))], int(time.time() * 1000), speed=2.0)
+        self.assertEqual(len(self.mock.connections), 1)
+
+        await self.hub.stop()
+
+        self.assertEqual(self.hub.streams, {})
+        self.assertTrue(self.mock.connections[0].close_stream)
+
+    async def test_always_opens_and_closes_asr_for_silent_audio_track(self):
+        c = await self.client()
+        await c.feed("file:silent", "Тихий", [("pcm", silence(20))], int(time.time() * 1000))
+        await c.leave("file:silent", "Тихий")
+
+        self.assertEqual(len(self.mock.connections), 1)
+        self.assertTrue(self.mock.connections[0].close_stream)
+        self.assertEqual(len(self.lifecycle("asr_opened", "file:silent")), 1)
+
+
 class FatalAuth(Base):
     key = "wrong"
     mock_kwargs = {"require_key": "right"}
@@ -360,6 +427,231 @@ class Protocol(Base):
         ev = self.lifecycle("bot_waiting_room")
         self.assertEqual(len(ev), 1)
         self.assertEqual(ev[0]["platform"], "telemost")
+
+
+class DiarizationUnitTests(unittest.TestCase):
+    def test_from_env_accepts_supported_models(self):
+        for model in ("latest", "v1"):
+            with self.subTest(model=model), patch.dict(os.environ, {"DEEPGRAM_DIARIZE_MODEL": model}):
+                self.assertEqual(Config.from_env().diarize_model, model)
+
+    def test_from_env_disables_diarization_for_empty_value(self):
+        with patch.dict(os.environ, {"DEEPGRAM_DIARIZE_MODEL": ""}):
+            self.assertIsNone(Config.from_env().diarize_model)
+
+    def test_supported_diarize_models_and_rejects_unsupported_model(self):
+        for model in ("latest", "v1"):
+            with self.subTest(model=model):
+                cfg = Config(asr_url="ws://localhost/v1/listen", asr_key="k", diarize_model=model)
+                cfg.validate()
+                query = parse_qs(urlparse(DeepgramSession(cfg, lambda r: None)._url()).query)
+                self.assertEqual(query["diarize_model"], [model])
+
+        for cfg in (
+            Config(asr_url="ws://localhost/v1/listen", asr_key="k", diarize_model="v2"),
+            Config(asr_url="ws://localhost/v1/listen", asr_key="k", asr_extra={"diarize_model": "v2"}),
+        ):
+            with self.subTest(cfg=cfg):
+                with self.assertRaisesRegex(ValueError, "diarize_model"):
+                    cfg.validate()
+                with self.assertRaisesRegex(ValueError, "diarize_model"):
+                    DeepgramSession(cfg, lambda r: None)._url()
+
+    def test_deepgram_url_with_and_without_diarize_model(self):
+        cfg_off = Config(asr_key="k")
+        url_off = DeepgramSession(cfg_off, lambda r: None)._url()
+        q_off = parse_qs(urlparse(url_off).query)
+        self.assertNotIn("diarize_model", q_off)
+        self.assertNotIn("diarize", q_off)
+
+        cfg_on = Config(asr_key="k", diarize_model="latest")
+        url_on = DeepgramSession(cfg_on, lambda r: None)._url()
+        q_on = parse_qs(urlparse(url_on).query)
+        self.assertEqual(q_on["diarize_model"], ["latest"])
+        self.assertNotIn("diarize", q_on)
+
+    def test_query_validation_rejects_both_conflict_sources_and_model_override(self):
+        conflicting_configs = (
+            Config(
+                asr_url="ws://localhost/v1/listen",
+                asr_key="k",
+                diarize_model="latest",
+                asr_extra={"diarize": "true"},
+            ),
+            Config(
+                asr_url="ws://localhost/v1/listen",
+                asr_key="k",
+                asr_extra={"diarize": "true", "diarize_model": "latest"},
+            ),
+            Config(
+                asr_url="ws://localhost/v1/listen",
+                asr_key="k",
+                diarize_model="latest",
+                asr_extra={"diarize_model": "v1"},
+            ),
+        )
+        for cfg in conflicting_configs:
+            with self.subTest(cfg=cfg):
+                with self.assertRaisesRegex(ValueError, "diarize"):
+                    cfg.validate()
+                with self.assertRaisesRegex(ValueError, "diarize"):
+                    DeepgramSession(cfg, lambda r: None)._url()
+
+    def test_handle_results_with_multiple_speakers_and_without_speaker(self):
+        results = []
+        sess = DeepgramSession(Config(asr_key="k", diarize_model="latest"), results.append)
+
+        sess._handle_results(
+            {
+                "type": "Results",
+                "is_final": True,
+                "speech_final": True,
+                "start": 1.0,
+                "duration": 2.0,
+                "channel": {
+                    "alternatives": [
+                        {
+                            "transcript": "привет всем здравствуйте как дела",
+                            "confidence": 0.94,
+                            "words": [
+                                {"word": "привет", "start": 1.0, "end": 1.3, "confidence": 0.95, "speaker": 0},
+                                {"word": "всем", "start": 1.35, "end": 1.6, "confidence": 0.93, "speaker": 0},
+                                {"word": "здравствуйте", "start": 1.7, "end": 2.2, "confidence": 0.97, "speaker": 1},
+                                {"word": "как", "start": 2.3, "end": 2.5, "confidence": 0.91, "speaker": 0},
+                                {"word": "дела", "start": 2.55, "end": 2.9, "confidence": 0.92, "speaker": 0},
+                            ],
+                        }
+                    ]
+                },
+            }
+        )
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(results[0].words), 5)
+        self.assertEqual([w["speaker"] for w in results[0].words], [0, 0, 1, 0, 0])
+
+        sess._handle_results(
+            {
+                "type": "Results",
+                "is_final": True,
+                "speech_final": True,
+                "start": 3.0,
+                "duration": 0.8,
+                "channel": {
+                    "alternatives": [
+                        {
+                            "transcript": "тишина",
+                            "confidence": 0.8,
+                            "words": [{"word": "тишина", "start": 3.0, "end": 3.8, "confidence": 0.8}],
+                        }
+                    ]
+                },
+            }
+        )
+        self.assertEqual(len(results), 2)
+        self.assertIsNone(results[1].words[0]["speaker"])
+
+    def test_segment_words_by_speaker_does_not_merge_non_adjacent(self):
+        words = [
+            {"word": "привет", "start": 1.0, "end": 1.3, "confidence": 0.95, "speaker": 0},
+            {"word": "всем", "start": 1.35, "end": 1.6, "confidence": 0.93, "speaker": 0},
+            {"word": "здравствуйте", "start": 1.7, "end": 2.2, "confidence": 0.97, "speaker": 1},
+            {"word": "как", "start": 2.3, "end": 2.5, "confidence": 0.91, "speaker": 0},
+            {"word": "дела", "start": 2.55, "end": 2.9, "confidence": 0.92, "speaker": 0},
+        ]
+        segs = segment_words_by_speaker(words, t0_ms=10000)
+        self.assertEqual(len(segs), 3)
+        self.assertEqual(segs[0], {"speaker": 0, "text": "привет всем", "start_ms": 11000, "end_ms": 11600})
+        self.assertEqual(segs[1], {"speaker": 1, "text": "здравствуйте", "start_ms": 11700, "end_ms": 12200})
+        self.assertEqual(segs[2], {"speaker": 0, "text": "как дела", "start_ms": 12300, "end_ms": 12900})
+
+
+class DiarizationIntegration(Base):
+    cfg_kwargs = {"diarize_model": "latest", "interim": True}
+    mock_kwargs = {"segment_s": 3.0}
+
+    def validate_transcripts(self, events):
+        schema_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "contract",
+            "transcript.schema.json",
+        )
+        with open(schema_path, encoding="utf-8") as schema_file:
+            schema = json.load(schema_file)
+        Draft202012Validator.check_schema(schema)
+        validator = Draft202012Validator(schema)
+        for event in events:
+            validator.validate(event)
+
+    async def test_diarization_preserves_words_segments_and_participant_id_in_jsonl(self):
+        c = await self.client()
+        base = int(time.time() * 1000)
+        with tempfile.TemporaryDirectory() as directory:
+            jsonl_path = os.path.join(directory, "diarized.jsonl")
+            jsink = JsonlSink(jsonl_path)
+            orig_emit = self.sink.emit
+            self.sink.emit = lambda ev: (orig_emit(ev), jsink.emit(ev))
+            try:
+                await c.feed("telemost:track_0", "дорожка 0", [("pcm", tone(2500, 350))], base, id_source="track_index")
+                await c.leave("telemost:track_0", name="дорожка 0")
+            finally:
+                jsink.close()
+
+            with open(jsonl_path, encoding="utf-8") as f:
+                lines = [json.loads(line) for line in f if line.strip()]
+
+        self.assertEqual(self.mock.connections[0].query.get("diarize_model"), "latest")
+        ts = [e for e in lines if e["type"] == "transcript"]
+        self.assertGreaterEqual(len(ts), 1)
+        self.assertTrue(any(not ev["is_final"] for ev in ts), "есть interim результат")
+        self.assertTrue(any(ev["is_final"] for ev in ts), "есть final результат")
+        for ev in ts:
+            self.assertEqual(ev["participant"]["id"], "telemost:track_0")
+            self.assertIn("words", ev)
+            self.assertIn("segments", ev)
+            self.assertTrue(all(w["speaker"] in (0, 1) for w in ev["words"]))
+            self.assertGreaterEqual(len(ev["segments"]), 2)
+            self.assertNotEqual(ev["segments"][0]["speaker"], ev["segments"][1]["speaker"])
+            self.assertEqual(ev.get("diarize_info"), {"model_uuid": "mock-diarizer-uuid-v1", "arch": "v1"})
+            for w in ev["words"]:
+                self.assertEqual({"word", "start", "end", "confidence", "speaker"} <= set(w), True)
+        self.validate_transcripts(ts)
+
+        closed = [e for e in lines if e["type"] == "lifecycle" and e["event"] == "asr_closed"]
+        self.assertEqual(len(closed), 1)
+        self.assertEqual(closed[0]["detail"].get("diarize_info"), {"model_uuid": "mock-diarizer-uuid-v1", "arch": "v1"})
+
+    async def test_diarization_warning_when_diarize_info_missing(self):
+        self.mock.simulate_missing_diarizer = True
+        c = await self.client()
+        base = int(time.time() * 1000)
+        await c.feed("telemost:track_0", "дорожка 0", [("pcm", tone(1500, 350))], base, id_source="track_index")
+        await c.leave("telemost:track_0", name="дорожка 0")
+
+        ts = self.transcripts("telemost:track_0")
+        self.assertGreaterEqual(len(ts), 1)
+        for ev in ts:
+            self.assertIsNone(ev.get("diarize_info"))
+            self.assertEqual(ev.get("diarize_warning"), "diarize_info_missing: diarizer did not run")
+        self.validate_transcripts(ts)
+
+        closed = self.lifecycle("asr_closed", "telemost:track_0")
+        self.assertEqual(len(closed), 1)
+        self.assertIsNone(closed[0]["detail"].get("diarize_info"))
+        self.assertEqual(closed[0]["detail"].get("diarize_warning"), "diarize_info_missing: diarizer did not run")
+
+
+class DiarizationDisabledBackwardCompat(Base):
+    async def test_disabled_diarization_keeps_legacy_event_shape(self):
+        c = await self.client()
+        base = int(time.time() * 1000)
+        await c.feed("file:a", "Аня", [("pcm", tone(1500, 300))], base)
+        await c.leave("file:a")
+        self.assertNotIn("diarize_model", self.mock.connections[0].query)
+        ts = self.transcripts("file:a")
+        self.assertGreaterEqual(len(ts), 1)
+        for ev in ts:
+            self.assertNotIn("words", ev)
+            self.assertNotIn("segments", ev)
 
 
 if __name__ == "__main__":

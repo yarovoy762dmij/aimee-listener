@@ -26,6 +26,8 @@ class AsrResult:
     duration_s: float
     confidence: float | None
     from_finalize: bool = False
+    words: list[dict] | None = None
+    diarize_info: dict | None = None
 
 
 OnResult = Callable[[AsrResult], None]
