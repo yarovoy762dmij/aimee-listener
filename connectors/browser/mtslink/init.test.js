@@ -21,6 +21,9 @@ function createHarness() {
   const processors = [];
   const blocks = [];
   const joinedTracks = [];
+  const leftTracks = [];
+  const tracks = new Map();
+  const audioContexts = [];
 
   class FakePeerConnection {
     constructor() {
@@ -32,14 +35,27 @@ function createHarness() {
     }
 
     dispatchTrack(trackId) {
-      this.listeners.get("track")({
-        track: {
+      let track = tracks.get(trackId);
+      if (!track) {
+        const listeners = new Map();
+        track = {
           id: trackId,
           kind: "audio",
           readyState: "live",
           muted: false,
           enabled: true,
-        },
+          addEventListener(name, callback) {
+            listeners.set(name, callback);
+          },
+          end() {
+            this.readyState = "ended";
+            listeners.get("ended")?.();
+          },
+        };
+        tracks.set(trackId, track);
+      }
+      this.listeners.get("track")({
+        track,
         receiver: null,
         transceiver: null,
       });
@@ -51,30 +67,38 @@ function createHarness() {
       this.sampleRate = sampleRate;
       this.state = "suspended";
       this.destination = {};
+      this.closeCalls = 0;
+      audioContexts.push(this);
     }
 
     createMediaStreamSource() {
-      return { connect() {} };
+      return { connect() {}, disconnect() { this.disconnected = true; } };
     }
 
     createScriptProcessor() {
-      const processor = { connect() {}, onaudioprocess: null };
+      const processor = { connect() {}, disconnect() { this.disconnected = true; }, onaudioprocess: null };
       processors.push(processor);
       return processor;
     }
 
     createGain() {
-      return { gain: { value: 1 }, connect() {} };
+      return { gain: { value: 1 }, connect() {}, disconnect() { this.disconnected = true; } };
     }
 
     async resume() {
       this.state = "running";
+    }
+
+    async close() {
+      this.closeCalls++;
+      this.state = "closed";
     }
   }
 
   const window = {
     RTCPeerConnection: FakePeerConnection,
     __onTrack: (trackId) => joinedTracks.push(trackId),
+    __onTrackEnded: (trackId) => leftTracks.push(trackId),
     __onPcm: (trackId, samples, tCaptureMs) =>
       blocks.push({ trackId, samples, tCaptureMs }),
   };
@@ -114,6 +138,11 @@ function createHarness() {
   return {
     addTrack,
     blocks,
+    joinedTracks,
+    leftTracks,
+    tracks,
+    audioContexts,
+    window,
     setNow(value) {
       nowMs = value;
     },
@@ -186,4 +215,37 @@ test("HubClient keeps Date.now timestamps by default and accepts an explicit tim
   assert.ok(decodeHeader(frames[0]).t_capture_ms >= before);
   assert.ok(decodeHeader(frames[0]).t_capture_ms <= after);
   assert.equal(decodeHeader(frames[1]).t_capture_ms, 123456);
+});
+
+test("MTS track end releases its pipeline and notifies the Hub once", async () => {
+  const harness = createHarness();
+  const processor = await harness.addTrack("track-ended");
+  const track = harness.tracks.get("track-ended");
+  const onAudioProcess = processor.onaudioprocess;
+
+  track.end();
+  track.end();
+  onAudioProcess(makeAudioEvent());
+  for (let attempt = 0; attempt < 20 && harness.leftTracks.length === 0; attempt++) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  assert.deepEqual(harness.leftTracks, ["track-ended"]);
+  assert.equal(harness.audioContexts[0].closeCalls, 1);
+  assert.equal(harness.audioContexts[0].state, "closed");
+  assert.equal(processor.onaudioprocess, null);
+  assert.equal(harness.blocks.length, 0, "PCM forwarding stops as soon as the track ends");
+});
+
+test("MTS ignores a repeated track event while the pipeline is active", async () => {
+  const harness = createHarness();
+  const processor = await harness.addTrack("track-repeat");
+  const pc = new harness.window.RTCPeerConnection();
+  pc.dispatchTrack("track-repeat");
+
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(harness.audioContexts.length, 1);
+  assert.deepEqual(harness.joinedTracks, ["track-repeat"]);
+  assert.equal(typeof processor.onaudioprocess, "function");
 });

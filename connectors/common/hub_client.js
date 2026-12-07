@@ -35,8 +35,24 @@ class HubClient {
     this.sendJson({ type: "participant_left", participant });
   }
 
+  participantLeftAndWait(participant, timeoutMs = 5000) {
+    return this._sendAndWaitForAck(
+      { type: "participant_left", participant },
+      (message) => message.for === "participant_left" && message.participant === participant.id,
+      timeoutMs,
+    );
+  }
+
   roomEnded() {
     this.sendJson({ type: "room_ended" });
+  }
+
+  roomEndedAndWait(timeoutMs = 5000) {
+    return this._sendAndWaitForAck(
+      { type: "room_ended" },
+      (message) => message.for === "room_ended" && message.room_id === this.roomId,
+      timeoutMs,
+    );
   }
 
   status(event, detail) {
@@ -65,6 +81,88 @@ class HubClient {
 
   close() {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.close();
+  }
+
+  closeAndWait(timeoutMs = 2000) {
+    const ws = this.ws;
+    if (!ws || ws.readyState === WebSocket.CLOSED) return Promise.resolve();
+
+    return new Promise((resolve, reject) => {
+      let timer;
+      const cleanup = () => {
+        clearTimeout(timer);
+        ws.off("close", onClose);
+      };
+      const onClose = () => {
+        cleanup();
+        resolve();
+      };
+
+      ws.once("close", onClose);
+      timer = setTimeout(() => {
+        cleanup();
+        ws.terminate();
+        reject(new Error(`Hub WebSocket did not close within ${timeoutMs} ms`));
+      }, timeoutMs);
+
+      if (ws.readyState === WebSocket.CONNECTING) {
+        ws.terminate();
+      } else if (ws.readyState === WebSocket.OPEN) {
+        ws.close();
+      }
+    });
+  }
+
+  _sendAndWaitForAck(message, matches, timeoutMs) {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error("Hub WebSocket is not open"));
+    }
+
+    return new Promise((resolve, reject) => {
+      let timer;
+      const cleanup = () => {
+        clearTimeout(timer);
+        ws.off("message", onMessage);
+        ws.off("close", onClose);
+        ws.off("error", onError);
+      };
+      const onMessage = (data) => {
+        let response;
+        try {
+          response = JSON.parse(data.toString());
+        } catch {
+          return;
+        }
+        if (response.type === "ack" && matches(response)) {
+          cleanup();
+          resolve(response);
+        }
+      };
+      const onClose = () => {
+        cleanup();
+        reject(new Error("Hub WebSocket closed before acknowledgement"));
+      };
+      const onError = (error) => {
+        cleanup();
+        reject(error);
+      };
+
+      ws.on("message", onMessage);
+      ws.once("close", onClose);
+      ws.once("error", onError);
+      timer = setTimeout(() => {
+        cleanup();
+        reject(new Error(`Hub acknowledgement timed out after ${timeoutMs} ms`));
+      }, timeoutMs);
+
+      try {
+        this.sendJson(message);
+      } catch (error) {
+        cleanup();
+        reject(error);
+      }
+    });
   }
 }
 
