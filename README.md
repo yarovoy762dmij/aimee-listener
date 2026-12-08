@@ -2,6 +2,8 @@
 
 AIMEE Listener — отдельный Python Hub и набор коннекторов для передачи аудио групповых звонков в потоковое распознавание Deepgram. Hub принимает аудиокадры, ведёт отдельный поток обработки для каждой дорожки участника и сохраняет события транскрипции и жизненного цикла в JSONL и/или выводит финальные реплики в консоль. Проект не является частью `aimee-gateway` или `aimee-device`.
 
+Основной воспроизводимый сценарий запуска — Windows 11 и PowerShell. Технический отчёт с архитектурой, проверенными результатами и ограничениями находится в [docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md).
+
 ## Возможности
 
 - **Python Hub** принимает WebSocket-соединения от коннекторов, проверяет формат кадров, ведёт поток для каждого сочетания платформы, встречи и участника, применяет энергетический VAD и управляет соединениями ASR.
@@ -54,7 +56,7 @@ git clone https://github.com/yarovoy762dmij/aimee-listener.git
 Set-Location aimee-listener
 ```
 
-Создайте и активируйте Python-окружение в Windows PowerShell, затем установите проект и зависимости:
+Виртуальное окружение рекомендуется, но не обязательно. Установите проект и Python-зависимости из корня репозитория:
 
 ```powershell
 py -3.11 -m venv .venv
@@ -63,7 +65,7 @@ python -m pip install --upgrade pip
 python -m pip install -e .
 ```
 
-Если политика PowerShell не разрешает активацию скрипта, не меняйте системную политику: используйте `.\.venv\Scripts\python.exe` вместо `python`.
+Если окружение не создаётся, используйте установленный Python 3.11+ и команды `python -m pip ...`. Если политика PowerShell не разрешает активацию скрипта, не меняйте системную политику: вызывайте `.\.venv\Scripts\python.exe` напрямую.
 
 Создайте корневой `.env` из шаблона, если его ещё нет, и заполните `DEEPGRAM_API_KEY`:
 
@@ -136,7 +138,7 @@ Discord Connector загружает переменные из файла тол
 
 ## Запуск Hub
 
-Из корня проекта в активированном Python venv:
+Из корня проекта после установки Python-зависимостей (venv рекомендуется, но не обязателен):
 
 ```powershell
 python -m hub
@@ -273,7 +275,7 @@ python scripts\supervisor.py --discord --host 127.0.0.1 --port 8765 --policy alw
 
 ### Ручная проверка в Windows 11
 
-Выполняйте команды из корня проекта в активированном `.venv`; для браузерных тестов вручную входите в настоящую встречу:
+Выполняйте команды из корня проекта. При использовании `.venv` активируйте его либо вызывайте `.\.venv\Scripts\python.exe` напрямую. Браузерные проверки требуют отдельной настоящей встречи и ручного входа; автоматические тесты их не заменяют.
 
 ```powershell
 # A. Discord отдельно
@@ -329,38 +331,48 @@ JSON UTF-8:        заголовок кадра
 
 ## Тестирование
 
-Установите тестовые зависимости из корня проекта:
+Установите Python-зависимость для тестов из корня проекта:
 
 ```powershell
 python -m pip install -e ".[test]"
 ```
 
-Запускайте команды из корня проекта:
+Запускайте Python- и полные Node.js-тесты из корня проекта:
 
 ```powershell
 python -m unittest discover -s tests -v
-node connectors\common\resample.test.js
-node connectors\browser\mtslink\init.test.js
-node connectors\discord\connect.test.js
+node --test connectors\common\resample.test.js connectors\common\hub_client.test.js connectors\browser\shutdown.test.js connectors\browser\mtslink\init.test.js connectors\browser\telemost\init.test.js connectors\discord\connect.test.js connectors\discord\bot.test.js
+npm test --prefix connectors\discord
 ```
 
 - Python `unittest` проверяет Hub, протокол, VAD, policies/таймауты ASR, переподключение, JSONL, обработку результатов и совместимость кадра Node → Python. Большинство сетевых сценариев используют локальный mock Deepgram.
-- `resample.test.js` проверяет преобразование PCM и разбиение на 20-мс кадры.
+- Node `--test` запускает тесты общего HubClient/wire-кода, Browser shutdown и аудиозахвата, Discord receiver и slash-command lifecycle. `npm test --prefix connectors\discord` отдельно повторяет набор Discord-тестов.
+- Корневой `connectors/package.json` содержит placeholder script, который намеренно завершается ошибкой; для полного Node-набора используйте перечисленную команду `node --test`.
 - `mtslink/init.test.js` запускает MTS INIT в тестовом VM с поддельными WebRTC/AudioContext объектами. Проверяются буферный остаток, непрерывность и независимость timestamp дорожек, а также поведение HubClient при явном и автоматическом timestamp. Это **синтетический тест**, не подключение к настоящей встрече.
 - `connect.test.js` проверяет жизненный цикл Discord-подписок и обработку PCM на поддельных receiver/decoder-потоках. Он **не** подключается к Discord.
 
-Для изменённого JavaScript можно дополнительно проверить синтаксис:
+Для проверки синтаксиса всех отслеживаемых JavaScript-файлов и компиляции всех отслеживаемых Python-файлов используйте из корня:
 
 ```powershell
-node --check connectors\browser\connect.js
-node --check connectors\browser\mtslink\init.js
-node --check connectors\discord\connect.js
+$jsFiles = git ls-files | Where-Object { $_ -like '*.js' }
+foreach ($file in $jsFiles) { node --check $file; if ($LASTEXITCODE -ne 0) { throw "node --check failed: $file" } }
+$pyFiles = git ls-files | Where-Object { $_ -like '*.py' }
+foreach ($file in $pyFiles) { python -m py_compile $file; if ($LASTEXITCODE -ne 0) { throw "py_compile failed: $file" } }
+git diff --check
 ```
+
+Для проверки локального JSONL без вывода текста транскрипций:
+
+```powershell
+python -c "import json; from pathlib import Path; p=Path('out/transcripts.jsonl'); rows=[json.loads(line) for line in p.open(encoding='utf-8')]; print(f'{len(rows)} valid JSONL records')"
+```
+
+Файл `out/transcripts.jsonl` содержит текст транскрипций и lifecycle-события. Он предназначен для локального использования и исключён из Git; перед передачей файла проверьте его содержимое и разрешение участников на обработку речи.
 
 ## Типовой сценарий запуска
 
 1. Установите зависимости, добавьте `DEEPGRAM_API_KEY` в корневой `.env` и настройте Discord `.env`, если запускаете Discord.
-2. Из корня активируйте `.venv` и запустите `python scripts\supervisor.py` с флагами выбранных источников. Для MTS Link и Telemost в рабочем сценарии указывайте `--policy always`; глобальное значение по умолчанию остаётся `on_speech`.
+2. Из корня запустите `python scripts\supervisor.py` с флагами выбранных источников (venv рекомендуется, но не обязателен). Для MTS Link и Telemost в рабочем сценарии указывайте `--policy always`; глобальное значение по умолчанию остаётся `on_speech`.
 3. Для MTS Link или Telemost вручную войдите во встречу в соответствующем окне Chromium. Для Discord бот подключится после команды `/join`.
 4. Говорите в встрече/канале и проверяйте финальные реплики в консоли Hub и события в `out/transcripts.jsonl`.
 5. Нажмите **Ctrl+C** один раз в окне Supervisor; он завершит коннекторы, затем Hub.
@@ -380,7 +392,11 @@ node --check connectors\discord\connect.js
 
 | Путь | Назначение |
 |---|---|
-| `hub/` | WebSocket Hub, конфигурация, потоки участников, VAD, Deepgram и output sinks |
+| `hub/__main__.py` | Точка входа `python -m hub`: CLI, загрузка `.env`, конфигурация запуска, обработка сигналов и graceful shutdown |
+| `hub/server.py` | Реализация класса `Hub`: WebSocket сервер и lifecycle потоков |
+| `hub/config.py` | Конфигурация Hub и её валидация |
+| `hub/sinks.py` | Вывод событий в консоль и append-only JSONL |
+| `hub/session.py`, `hub/vad.py`, `hub/wire.py` | Потоки участников, VAD и проверка аудиокадров |
 | `hub/asr/` | Интерфейс ASR и потоковая реализация Deepgram |
 | `connectors/common/` | Общий HubClient, wire-формат и обработка PCM |
 | `connectors/browser/` | Playwright connector для Telemost и MTS Link |
@@ -391,5 +407,5 @@ node --check connectors\discord\connect.js
 | `tools/mock_deepgram.py` | Локальный mock Deepgram; генерирует условный текст, не распознаёт речь |
 | `tests/` | Python unit- и локальные Hub/ASR-протокольные тесты |
 | `scripts/supervisor.py` | Единый запуск Hub и выбранных коннекторов с согласованным shutdown |
-| `docs/` | Исследовательские заметки и ручные проверки; команды в этом README соответствуют текущим entry point-ам и manifest-файлам |
+| `docs/TECHNICAL_REPORT.md` | Актуальная архитектура, подтверждённые проверки и ограничения |
 | `spikes/` | Экспериментальные материалы; не являются обязательной частью текущего сценария запуска |
