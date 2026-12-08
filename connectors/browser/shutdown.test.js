@@ -1,9 +1,11 @@
 const assert = require("node:assert/strict");
-const { EventEmitter } = require("node:events");
+const { EventEmitter, once } = require("node:events");
+const { Readable } = require("node:stream");
 const test = require("node:test");
 const {
   createShutdown,
   DEFAULT_TIMEOUTS,
+  listenForShutdownCommand,
   maximumGracefulShutdownMs,
   registerUnexpectedExitHandlers,
 } = require("./shutdown");
@@ -13,6 +15,27 @@ test("emergency timeout exceeds the maximum graceful shutdown budget by five sec
     DEFAULT_TIMEOUTS.emergency >= maximumGracefulShutdownMs() + 5000,
     "emergency timeout must leave cleanup time after every stage timeout",
   );
+});
+
+test("browser shutdown command runs once and EOF does not trigger shutdown", async () => {
+  let shutdownCalls = 0;
+  let resolveShutdown;
+  const shutdownRequested = new Promise((resolve) => { resolveShutdown = resolve; });
+  const commands = listenForShutdownCommand(
+    Readable.from(["shutdown\n", "shutdown\n"]),
+    () => {
+      shutdownCalls++;
+      resolveShutdown();
+    },
+    (error) => { throw error; },
+  );
+  await once(commands, "close");
+  await shutdownRequested;
+  assert.equal(shutdownCalls, 1);
+
+  const eofCommands = listenForShutdownCommand(Readable.from([]), () => { shutdownCalls++; });
+  await once(eofCommands, "close");
+  assert.equal(shutdownCalls, 1);
 });
 
 test("unexpected page and browser exits trigger shutdown only once", () => {
@@ -80,6 +103,7 @@ test("browser shutdown is idempotent and waits for ACK before closing resources"
         calls.push("websocket");
       },
     },
+    page: { async close() { calls.push("page"); } },
     context: { async close() { calls.push("context"); } },
     browser: { async close() { calls.push("browser"); } },
   };
@@ -90,7 +114,28 @@ test("browser shutdown is idempotent and waits for ACK before closing resources"
   assert.strictEqual(second, first);
   await Promise.all([first, second]);
 
-  assert.deepEqual(calls, ["room_ended", "websocket", "context", "browser"]);
+  assert.deepEqual(calls, ["room_ended", "websocket", "page", "context", "browser"]);
+});
+
+test("browser shutdown waits for startup operations before closing the Hub", async () => {
+  const calls = [];
+  let finishInitialization;
+  const initialization = new Promise((resolve) => { finishInitialization = resolve; });
+  const resources = {
+    pending: new Set([initialization]),
+    hub: {
+      async roomEndedAndWait() { calls.push("room_ended"); },
+      async closeAndWait() { calls.push("websocket"); },
+    },
+  };
+  const shutdown = createShutdown(resources, { emergencyTimeoutMs: 1000 });
+
+  const pendingShutdown = shutdown();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, []);
+  finishInitialization();
+  await pendingShutdown;
+  assert.deepEqual(calls, ["room_ended", "websocket"]);
 });
 
 test("browser shutdown continues cleanup when the Hub acknowledgement fails", async () => {

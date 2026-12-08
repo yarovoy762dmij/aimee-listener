@@ -3,6 +3,11 @@
   "private": true,
   "version": "0.1.0",
   "description": "Discord-коннектор: Voice Gateway + DAVE → хаб",
+  "scripts": {
+    "start": "node --env-file=.env connect.js",
+    "deploy-commands": "node --env-file=.env deploy-commands.js",
+    "test": "node --test connect.test.js bot.test.js"
+  },
   "dependencies": {
     "@discordjs/voice": "0.19.2",
     "@snazzah/davey": "0.2.0",

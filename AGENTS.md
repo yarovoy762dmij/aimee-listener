@@ -1,85 +1,82 @@
-# AIMEE Listener — Project Instructions
+# AIMEE Listener — инструкции для разработки
 
-## 1. Project purpose
+## Назначение и границы
 
-This repository contains a standalone Python service called
-aimee-listener.
+Репозиторий содержит самостоятельный Python Hub и коннекторы для передачи аудио групповых звонков в потоковый ASR. Проект не является частью AIMEE core.
 
-Its purpose is to capture audio from group calls, process audio streams,
-and send them to AIMEE transcription infrastructure.
+- Не менять `aimee-gateway` или `aimee-device`.
+- Не добавлять Session Manager, HTTP API, Dashboard или per-platform ASR policy без отдельного запроса.
+- Платформенную работу держать в соответствующем connector; Deepgram и нормализация входящего PCM принадлежат Hub.
+- Не считать работу коннектора подтверждённой только потому, что прошли mock/unit-тесты. Отдельно указывать синтетические, интеграционные и live-проверки.
+- Не устанавливать новые runtime-зависимости без необходимости и объяснения.
 
-Target platforms:
-- Discord
-- MTS Link
-- Yandex Telemost
+## Карта реализации
 
-The service should produce transcription events containing:
-- participant_id
-- timestamps
-- recognized text
+- `hub/__main__.py` — точка входа `python -m hub`: CLI, загрузка корневого `.env`, конфигурация запуска, обработка сигналов и graceful shutdown. `hub/main.py` отсутствует; не создавать дублирующую точку входа без запроса.
+- `hub/server.py` — реализация класса `Hub`: WebSocket сервер, ключ потока `(platform, room_id, participant.id)`, lifecycle и cleanup.
+- `hub/config.py` — единый `Config.from_env()` и валидация.
+- `hub/wire.py` — проверка и декодирование бинарных PCM-кадров.
+- `hub/session.py`, `hub/vad.py` — очередь участника, временная шкала, VAD, ASR policy, KeepAlive и переподключение.
+- `hub/asr/` — интерфейс ASR и Deepgram streaming adapter.
+- `hub/sinks.py` — консольный и append-only JSONL output.
+- `connectors/common/` — общий Node HubClient, frame encoder и ресэмплинг.
+- `connectors/discord/bot.js` — `/join`, `/leave`, `/status`, per-guild voice sessions и stdin shutdown.
+- `connectors/discord/connect.js` — Discord receiver, Opus decoding и PCM lifecycle одного receiver.
+- `connectors/browser/connect.js` — отдельный Playwright Chromium Worker для выбранной встречи.
+- `connectors/browser/telemost/` и `connectors/browser/mtslink/` — отдельные capture pipelines.
+- `scripts/supervisor.py` — запуск процессов, readiness, лог-префиксы и упорядоченный shutdown.
+- `connectors/file_replay.py` — replay PCM-файлов для проверки Hub.
+- `contract/` — JSON Schema внешних сообщений и событий.
+- `tests/`, `connectors/**/*.test.js` — автоматические тесты; исследовательские прототипы находятся в `spikes/`.
 
-## 2. Architecture principles
+README описывает команды для пользователя; [текущий технический отчёт](docs/TECHNICAL_REPORT.md) фиксирует архитектурные факты, доказательства и ограничения. Не добавлять параллельные документы с дублирующей картой архитектуры или инструкциями запуска; отдельные исследовательские материалы сохранять только при наличии уникальной актуальной ценности.
 
-- Keep this service independent from AIMEE core.
-- Do not modify aimee-gateway or aimee-device.
-- Keep platform-specific logic inside separate connectors.
-- Use a shared Hub/interface for forwarding audio.
-- Keep Deepgram integration separate from platform-specific capture.
-- Preserve participant identity whenever the platform allows it.
-- Handle connection failures, disconnections and resource cleanup.
+## Контракт аудио и lifecycle
 
-## 3. Important technical constraints
+- Аудиокадр: uint32 big-endian длины JSON header, JSON UTF-8 и PCM payload в одном WebSocket binary message.
+- PCM: mono `pcm_s16le`, 16 kHz; типичный кадр — 320 samples / 20 ms. Не предполагать формат без проверки источника.
+- Control-сообщения идут WebSocket text JSON. Участники идентифицируются `participant.id`; `speaker` из Deepgram diarization — отдельная метка распознавания, не замена ID участника.
+- `participant_left` завершает поток участника; `room_ended` завершает все потоки комнаты. Hub отдаёт ACK на оба сообщения.
+- `participant_joined` сам по себе не открывает ASR. Политика `always` открывает сессию на первом PCM; `on_speech` использует энергетический VAD, preroll и idle close.
+- Не менять формат wire-протокола и общие интерфейсы без обновления producer, consumer, схем и тестов.
+- При cleanup предотвращать позднюю отправку PCM; cleanup должен быть идемпотентен и не позволять callback старого pipeline трогать новый.
 
-- Do not assume that browser access means audio capture works.
-- Do not claim a platform connector works based only on mocks.
-- Verify audio capture with a real test call whenever possible.
-- Verify the actual audio format before sending data to the Hub.
-- Avoid duplicate audio pipelines for the same participant.
-- Avoid unnecessary architectural rewrites.
-- Do not introduce new dependencies without explaining why.
+## Безопасность и данные
 
-## 4. Development rules
+- Никогда не читать или печатать реальные значения `.env`, токены, ключи, cookies и содержимое транскрипций для диагностики.
+- Корневой `.env` содержит секрет Hub/Deepgram; Supervisor намеренно не передаёт секреты коннекторам. Discord credentials загружаются из `connectors/discord/.env`.
+- `out/` содержит локальные runtime-данные (в том числе потенциально персональные транскрипции), игнорируется Git и не должен очищаться или включаться в коммиты без явного запроса.
+- Не выполнять запись, отправку или live-захват речи без разрешённой встречи и соответствующего согласия.
 
-Before changing code:
-1. Inspect the existing implementation.
-2. Check the current Git branch and working tree.
-3. Identify the exact files that need modification.
-4. Explain the proposed approach briefly.
+## Рабочий процесс
 
-During implementation:
-- Make focused changes.
-- Preserve existing interfaces unless a change is necessary.
-- Add or update tests.
-- Do not overwrite unrelated user changes.
-- Do not push, merge, or delete branches without explicit permission.
+1. Перед изменениями проверь `git status --short`, ветку и текущий diff. Сохраняй чужие незакоммиченные правки.
+2. Прочитай нужный код и тесты; предложи только узкие изменения, прямо необходимые задаче.
+3. Обновляй непосредственно связанную документацию и тесты. Не выдавай тесты с mock за проверку реального Discord/MTS Link/Telemost.
+4. Запускай релевантные тесты, затем нужные проверки синтаксиса и `git diff --check`.
+5. В итогах перечисляй изменённые файлы, команды/результаты проверок, ограничения и незавершённое.
+6. Не делай commit, push, merge, удаление файлов или установку зависимостей без прямого разрешения.
 
-After implementation:
-1. Run relevant tests.
-2. Report which tests passed and failed.
-3. List modified files.
-4. Explain known limitations.
-5. Show the Git diff summary.
-6. State what remains unfinished.
+## Проверки (Windows PowerShell, из корня)
 
-## 5. Current project objective
+Python: `python -m unittest discover -s tests -v`. Установка тестовой extra: `python -m pip install -e ".[test]"`.
 
-Deliver a working MVP for:
-- Discord audio capture
-- MTS Link audio capture
-- Yandex Telemost audio capture
-- Audio forwarding through the shared Hub
-- Deepgram transcription integration
+Полный набор Node.js tests:
 
-Priority: a reproducible working demonstration is more important
-than premature refactoring or perfect architecture.
+```powershell
+node --test connectors\common\resample.test.js connectors\common\hub_client.test.js connectors\browser\shutdown.test.js connectors\browser\mtslink\init.test.js connectors\browser\telemost\init.test.js connectors\discord\connect.test.js connectors\discord\bot.test.js
+```
 
-## 6. Working style
+Discord-only shortcut: `npm test --prefix connectors\discord`. Корневой `connectors/package.json` содержит placeholder `test` script, который завершается ошибкой; не использовать его как общий тестовый runner.
 
-- Do not scan the entire repository repeatedly if the relevant files
-  and previous findings are already known.
-- Start with a narrow investigation.
-- Do not implement unrelated improvements.
-- If requirements are unclear, ask before making a risky change.
-- If a task is too large, stop at a clear checkpoint and report progress.
-- Never report a feature as implemented until it has been tested
-  at the level claimed.
+Для всех отслеживаемых исходников:
+
+```powershell
+$jsFiles = git ls-files | Where-Object { $_ -like '*.js' }
+foreach ($file in $jsFiles) { node --check $file; if ($LASTEXITCODE -ne 0) { throw "node --check failed: $file" } }
+$pyFiles = git ls-files | Where-Object { $_ -like '*.py' }
+foreach ($file in $pyFiles) { python -m py_compile $file; if ($LASTEXITCODE -ne 0) { throw "py_compile failed: $file" } }
+git diff --check
+```
+
+Основная целевая среда запуска — Windows 11; Node.js для текущих коннекторов должен быть не ниже 22.12. Supervisor не устанавливает зависимости и не перезапускает завершившиеся коннекторы.

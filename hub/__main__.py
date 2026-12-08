@@ -9,6 +9,8 @@ import argparse
 import asyncio
 import logging
 import signal
+import sys
+import threading
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -23,12 +25,24 @@ def load_project_env(dotenv_path: Path | None = None) -> None:
     load_dotenv(dotenv_path=path, override=False)
 
 
-async def amain(cfg: Config) -> None:
+def _start_stdin_shutdown_listener(loop: asyncio.AbstractEventLoop, stop: asyncio.Event, stdin) -> None:
+    def read_commands() -> None:
+        for line in iter(stdin.readline, ""):
+            if line.strip() == "shutdown":
+                loop.call_soon_threadsafe(stop.set)
+                return
+
+    threading.Thread(target=read_commands, name="hub-stdin-shutdown", daemon=True).start()
+
+
+async def amain(cfg: Config, stdin=None) -> None:
     sink = MultiSink(JsonlSink(cfg.out_path) if cfg.out_path else None, ConsoleSink() if cfg.print_transcripts else None)
     hub = Hub(cfg, sink)
     await hub.start()
+    logging.getLogger("hub").info("AIMEE_LISTENER_HUB_READY %s %s", cfg.host, hub.port)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
+    _start_stdin_shutdown_listener(loop, stop, stdin if stdin is not None else sys.stdin)
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, stop.set)

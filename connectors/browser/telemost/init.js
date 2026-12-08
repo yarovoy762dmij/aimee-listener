@@ -7,10 +7,6 @@ function init() {
     pipeline.active = false;
     pipelines.delete(pipeline.trackId);
     pipeline.peerConnection.__trackPipelines.delete(pipeline);
-    if (pipeline.peerConnection.__statsIntervals.has(pipeline.trackId)) {
-      clearInterval(pipeline.peerConnection.__statsIntervals.get(pipeline.trackId));
-      pipeline.peerConnection.__statsIntervals.delete(pipeline.trackId);
-    }
 
     if (pipeline.node) {
       try {
@@ -91,34 +87,6 @@ function init() {
     }
 
     try {
-      const receiver = event.receiver;
-      if (receiver && typeof receiver.getStats === "function") {
-        const intervalId = setInterval(async () => {
-          try {
-            const stats = await receiver.getStats();
-            stats.forEach((record) => {
-              if (record.type !== "inbound-rtp") return;
-              const detail = {
-                trackId: track.id,
-                trackIdentifier: record.trackIdentifier,
-                mid: record.mid,
-                ssrc: record.ssrc,
-                bytesReceived: record.bytesReceived,
-                packetsReceived: record.packetsReceived,
-                totalAudioEnergy: record.totalAudioEnergy,
-                totalSamplesDuration: record.totalSamplesDuration,
-              };
-              if (typeof window.__onStats === "function") {
-                window.__onStats(detail);
-              }
-            });
-          } catch (error) {
-            console.log("getStats ошибка для трека", track.id, String(error));
-          }
-        }, 1000);
-        peerConnection.__statsIntervals.set(track.id, intervalId);
-      }
-
       pipeline.audioContext = new AudioContext({ sampleRate: 48000 });
       const code =
         "class P extends AudioWorkletProcessor{constructor(){super();this.acc=[]}process(i){const c=i[0]&&i[0][0];if(!c)return true;for(let k=0;k+2<c.length;k+=3){const v=(c[k]+c[k+1]+c[k+2])/3;this.acc.push(Math.max(-1,Math.min(1,v)));if(this.acc.length>=320){const f=this.acc.splice(0,320);const i16=new Int16Array(320);for(let j=0;j<320;j++)i16[j]=f[j]*32767;this.port.postMessage(i16)}}return true}}registerProcessor('cap',P);";
@@ -154,15 +122,12 @@ function init() {
   window.RTCPeerConnection = class extends OriginalRTCPeerConnection {
     constructor(...args) {
       super(...args);
-      this.__statsIntervals = new Map();
       this.__trackPipelines = new Set();
       this.addEventListener("track", (event) => {
         void handleTrack(this, event);
       });
       this.addEventListener("connectionstatechange", () => {
         if (this.connectionState !== "closed" && this.connectionState !== "failed") return;
-        this.__statsIntervals.forEach((intervalId) => clearInterval(intervalId));
-        this.__statsIntervals.clear();
         for (const pipeline of this.__trackPipelines) {
           void stopPipeline(pipeline).catch((error) => {
             console.error("Telemost peer connection cleanup failed", error);

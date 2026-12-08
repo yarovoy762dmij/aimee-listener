@@ -12,7 +12,11 @@ const { chromium } = require("playwright");
 const { HubClient } = require("../common/hub_client");
 const mtsLinkConnector = require("./mtslink/init");
 const telemostConnector = require("./telemost/init");
-const { createShutdown, registerUnexpectedExitHandlers } = require("./shutdown");
+const {
+  createShutdown,
+  listenForShutdownCommand,
+  registerUnexpectedExitHandlers,
+} = require("./shutdown");
 
 function arg(name, def) {
   const i = process.argv.indexOf(`--${name}`);
@@ -35,7 +39,7 @@ if (!["telemost", "mtslink"].includes(platform) || !url) {
 }
 
 async function main() {
-  const resources = { hub: null, browser: null, context: null, pending: new Set() };
+  const resources = { hub: null, browser: null, context: null, page: null, pending: new Set() };
   const known = new Set();
   const lifecycleHandlerCleanups = [];
   let shuttingDown = false;
@@ -68,6 +72,7 @@ async function main() {
       process.exitCode = 1;
     });
   };
+  const shutdownCommands = listenForShutdownCommand(process.stdin, handleSignal);
   const trackResource = (key, creation) => {
     const pending = Promise.resolve(creation).then(async (resource) => {
       resources[key] = resource;
@@ -113,7 +118,13 @@ async function main() {
 
   try {
     resources.hub = new HubClient({ url: hubUrl, platform, roomId });
-    await resources.hub.connect();
+    const hubConnection = resources.hub.connect();
+    resources.pending.add(hubConnection);
+    try {
+      await hubConnection;
+    } finally {
+      resources.pending.delete(hubConnection);
+    }
     if (shuttingDown) return;
     resources.hub.status("bot_connecting");
     console.log("хаб:", hubUrl, "платформа:", platform);
@@ -121,13 +132,16 @@ async function main() {
     await trackResource("browser", chromium.launch({
       headless: false,
       channel: process.env.PROBE_CHANNEL || undefined,
+      handleSIGINT: false,
+      handleSIGTERM: false,
       args: ["--autoplay-policy=no-user-gesture-required"],
     }));
     watchUnexpectedExit({ browser: resources.browser });
     if (shuttingDown) return;
     await trackResource("context", resources.browser.newContext());
     if (shuttingDown) return;
-    const page = await resources.context.newPage();
+    const page = await trackResource("page", resources.context.newPage());
+    if (shuttingDown) return;
     watchUnexpectedExit({ page });
 
     const pageInit = platform === "mtslink" ? mtsLinkConnector.init : telemostConnector.init;
@@ -170,22 +184,20 @@ async function main() {
       }
     });
 
-    await page.exposeFunction("__onStats", (record) => {
-      console.log("статистика трека:", JSON.stringify(record));
-    });
-
     await page.addInitScript(pageInit);
     await page.goto(url);
     if (shuttingDown) return;
-    console.log("Войдите во встречу в открытом окне. Микрофон бота: «Блокировать». Ctrl+C — выход.\n");
+    console.log("Войдите во встречу в открытом окне. Микрофон бота: «Блокировать». Команда shutdown или Ctrl+C — выход.\n");
 
     await new Promise((resolve) => {
       resolveShutdownWait = resolve;
       if (shuttingDown) resolve();
     });
   } catch (error) {
-    console.error(error);
-    process.exitCode = 1;
+    if (!shuttingDown) {
+      console.error(error);
+      process.exitCode = 1;
+    }
   } finally {
     lifecycleHandlerCleanups.forEach((cleanup) => cleanup());
     try {
@@ -196,6 +208,7 @@ async function main() {
     } finally {
       process.off("SIGINT", handleSignal);
       process.off("SIGTERM", handleSignal);
+      shutdownCommands.close();
     }
   }
 }

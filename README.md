@@ -2,12 +2,14 @@
 
 AIMEE Listener — отдельный Python Hub и набор коннекторов для передачи аудио групповых звонков в потоковое распознавание Deepgram. Hub принимает аудиокадры, ведёт отдельный поток обработки для каждой дорожки участника и сохраняет события транскрипции и жизненного цикла в JSONL и/или выводит финальные реплики в консоль. Проект не является частью `aimee-gateway` или `aimee-device`.
 
+Основной воспроизводимый сценарий запуска — Windows 11 и PowerShell. Технический отчёт с архитектурой, проверенными результатами и ограничениями находится в [docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md).
+
 ## Возможности
 
 - **Python Hub** принимает WebSocket-соединения от коннекторов, проверяет формат кадров, ведёт поток для каждого сочетания платформы, встречи и участника, применяет энергетический VAD и управляет соединениями ASR.
 - **Deepgram ASR** получает PCM по отдельному WebSocket-соединению на поток участника. По умолчанию Hub открывает ASR-поток при обнаружении достаточно громкого аудио; также доступна политика `always`.
 - **Browser Connector** открывает отдельное окно Chromium через Playwright для MTS Link или Яндекс Телемоста. Пользователь сам входит во встречу, а коннектор передаёт полученные WebRTC-аудиодорожки в Hub.
-- **Discord Connector** входит в заданный голосовой канал от имени Discord-бота, подписывается на аудио участников, декодирует Opus и передаёт звук в Hub.
+- **Discord Connector** подключается к выбранному командой `/join` голосовому каналу от имени Discord-бота, подписывается на аудио участников, декодирует Opus и передаёт звук в Hub; отключение выполняется через `/leave`.
 - Коннекторы отправляют **моно PCM signed 16-bit little-endian, 16 000 Гц** с временной меткой кадра и последовательным номером; точность временной метки зависит от коннектора.
 - Если платформа отдаёт отдельные аудиодорожки, Hub обрабатывает их независимо. Для браузерных площадок участник пока определяется по ID аудиодорожки, а не по имени пользователя.
 - Результаты записываются в JSONL (по умолчанию `out/transcripts.jsonl`) и финальные реплики выводятся в консоль. Аудио в файлы Hub не записывает.
@@ -54,7 +56,7 @@ git clone https://github.com/yarovoy762dmij/aimee-listener.git
 Set-Location aimee-listener
 ```
 
-Создайте и активируйте Python-окружение в Windows PowerShell, затем установите проект и зависимости:
+Виртуальное окружение рекомендуется, но не обязательно. Установите проект и Python-зависимости из корня репозитория:
 
 ```powershell
 py -3.11 -m venv .venv
@@ -63,7 +65,7 @@ python -m pip install --upgrade pip
 python -m pip install -e .
 ```
 
-Если политика PowerShell не разрешает активацию скрипта, не меняйте системную политику: используйте `.\.venv\Scripts\python.exe` вместо `python`.
+Если окружение не создаётся, используйте установленный Python 3.11+ и команды `python -m pip ...`. Если политика PowerShell не разрешает активацию скрипта, не меняйте системную политику: вызывайте `.\.venv\Scripts\python.exe` напрямую.
 
 Создайте корневой `.env` из шаблона, если его ещё нет, и заполните `DEEPGRAM_API_KEY`:
 
@@ -129,16 +131,14 @@ Discord Connector загружает переменные из файла тол
 | Переменная | Назначение | Значение по умолчанию | Обязательность | Где задаётся |
 |---|---|---|---|---|
 | `DISCORD_TOKEN` | Токен Discord-бота | Не задан | Да | `connectors/discord/.env`, шаблон [connectors/discord/.env.example](connectors/discord/.env.example) |
-| `GUILD_ID` | ID Discord-сервера | Не задан | Да | `connectors/discord/.env`, `.env.example` |
-| `VOICE_CHANNEL_ID` | ID голосового канала | Не задан | Да | `connectors/discord/.env`, `.env.example` |
-| `HUB_URL` | WebSocket URL Hub | `ws://127.0.0.1:8765` | Нет | `connectors/discord/.env`, `.env.example` |
-| `ROOM_ID` | Идентификатор комнаты в Hub | Значение `VOICE_CHANNEL_ID` | Нет | `connectors/discord/.env`, `.env.example` |
+| `DISCORD_CLIENT_ID` | ID Discord application для регистрации глобальных команд | Не задан | Да | `connectors/discord/.env`, `.env.example` |
+| `HUB_URL` | WebSocket URL Hub (`ws://` или `wss://`) | `ws://127.0.0.1:8765` | Нет | `connectors/discord/.env`, `.env.example` |
 
 **Не коммитьте реальные ключи и токены**, не вставляйте их в команды, README, issues или чаты. Корневой `.env` и `connectors/discord/.env` предназначены только для локальных секретов; `.gitignore` исключает `.env`.
 
 ## Запуск Hub
 
-Из корня проекта в активированном Python venv:
+Из корня проекта после установки Python-зависимостей (venv рекомендуется, но не обязателен):
 
 ```powershell
 python -m hub
@@ -193,23 +193,113 @@ node connect.js --platform mtslink --url "https://ссылка-на-встреч
 
 ## Запуск Discord
 
-Discord-сервер и голосовой канал выбираются **статически** переменными `GUILD_ID` и `VOICE_CHANNEL_ID`. Команд Discord для динамического выбора сервера/канала нет. Listener также не создаёт и не генерирует ссылку приглашения бота: добавьте приложение на сервер обычным способом через портал Discord Developer.
+Discord bot остаётся онлайн, но **не подключается к голосовому каналу автоматически**. После одноразовой регистрации глобальных slash-команд можно управлять отдельными голосовыми сессиями для разных серверов:
 
-1. Создайте Discord application и bot, добавьте его на нужный сервер с разрешениями как минимум для просмотра канала и подключения к голосовому каналу.
-2. Скопируйте шаблон, если локального `.env` ещё нет, и заполните `DISCORD_TOKEN`, `GUILD_ID`, `VOICE_CHANNEL_ID`:
+- `/join channel:<voice channel>` подключает bot к обычному голосовому каналу текущего сервера. Вызывающему нужны `Manage Channels`; bot нужны `View Channel` и `Connect`.
+- `/leave` завершает только голосовую сессию текущего сервера и также требует `Manage Channels`.
+- `/status` показывает состояние текущего сервера (`disconnected`, `connecting`, `connected` или `stopping`) и имя канала, если bot подключён. Команда доступна всем участникам сервера.
+
+Каждый сервер имеет независимую сессию и Hub room. Повторный `/join` в том же канале не создаёт вторую сессию; выбор другого канала сначала завершает прежнюю сессию этого сервера. Другие серверы при этом не затрагиваются.
+
+1. Создайте Discord application и bot. Приглашайте приложение на сервера со scopes `bot` и `applications.commands`; включите bot permissions `View Channel` и `Connect`. Для управления сессиями участнику нужны `Manage Channels`.
+2. Скопируйте шаблон, если локального `.env` ещё нет, и заполните `DISCORD_TOKEN`, `DISCORD_CLIENT_ID` и `HUB_URL`:
 
    ```powershell
    Set-Location connectors\discord
    if (-not (Test-Path .env)) { Copy-Item .env.example .env }
    ```
 
-3. Из `connectors/discord` запустите:
+3. Один раз зарегистрируйте глобальные slash-команды:
 
    ```powershell
-   node --env-file=.env connect.js
+   npm run deploy-commands
    ```
 
-В коде запрашиваются Gateway intents `Guilds` и `GuildVoiceStates`. Бот подключается к указанному каналу с выключенным собственным микрофоном (`selfMute: true`) и включённым приёмом голоса (`selfDeaf: false`), затем подписывается на дорожки говорящих. Приём Discord audio через DAVE реализован с `@discordjs/voice`, но комментарий в исходнике отмечает, что его работа не подтверждена реальным тестом на Discord-сервере; автоматические тесты коннектора используют синтетические потоки.
+4. Запустите bot из `connectors/discord`:
+
+   ```powershell
+   npm start
+   ```
+
+Команды регистрируются отдельно и не разворачиваются при каждом запуске bot. Gateway intents: `Guilds` и `GuildVoiceStates`. После `/join` bot подключается с выключенным собственным микрофоном (`selfMute: true`), но с включённым приёмом голоса (`selfDeaf: false`), и использует DAVE encryption. Приём Discord audio через DAVE успешно проверен в реальном голосовом вызове; автоматические тесты отдельно используют mock-соединения и синтетические аудиопотоки.
+
+## Единый запуск через Supervisor
+
+Для совместного запуска Hub и выбранных коннекторов из корня проекта используйте `scripts\supervisor.py`. Корневой `.env` загружается тем же механизмом, что и при `python -m hub`; перед запуском добавьте туда `DEEPGRAM_API_KEY`. Для Discord отдельно настройте `connectors\discord\.env` (`DISCORD_TOKEN`, `DISCORD_CLIENT_ID`). Если шаблонные файлы ещё не скопированы:
+
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+if (-not (Test-Path connectors\discord\.env)) { Copy-Item connectors\discord\.env.example connectors\discord\.env }
+```
+
+Supervisor передаёт всем коннекторам `HUB_URL`, рассчитанный из эффективных `--host` и `--port`; это значение окружения имеет приоритет над `HUB_URL` в Discord `.env`.
+
+Python-пакеты и Node-зависимости устанавливаются вручную, автоматически Supervisor ничего не устанавливает:
+
+```powershell
+python -m pip install -e .
+Push-Location connectors
+npm ci
+Pop-Location
+Push-Location connectors\discord
+npm ci
+Pop-Location
+Push-Location connectors\browser
+npm ci
+npx playwright install chromium
+Pop-Location
+```
+
+Запускайте только нужные источники; их можно сочетать:
+
+```powershell
+# Только Discord
+python scripts\supervisor.py --discord
+
+# Только Telemost или MTS Link
+python scripts\supervisor.py --telemost-url "https://telemost.yandex.ru/ссылка-на-встречу"
+python scripts\supervisor.py --mtslink-url "https://ссылка-на-встречу"
+
+# Все источники
+python scripts\supervisor.py --discord --telemost-url "https://telemost.yandex.ru/ссылка-на-встречу" --mtslink-url "https://ссылка-на-встречу"
+
+# Параметры Hub; если не указаны, берутся из корневого .env или Config по умолчанию
+python scripts\supervisor.py --discord --host 127.0.0.1 --port 8765 --policy always
+```
+
+Если не выбран ни один коннектор, Supervisor завершится с ошибкой и не запустит Hub. Он сначала проверяет зависимости и доступность порта, запускает один Hub и дожидается его TCP-ready состояния, затем запускает выбранные коннекторы. Для `--host 0.0.0.0` коннекторы используют `127.0.0.1`, а для `--host ::` — `::1`. При `--policy always` для браузерных источников выводится предупреждение о возможном расходе Deepgram на пустых аудиотреках.
+
+Для Browser Connector откроется отдельное окно Chromium на каждую выбранную платформу; во встречу нужно войти вручную. Закрытие окна завершает соответствующий Worker, который не перезапускается; остальные коннекторы продолжают работу. Когда завершатся все коннекторы, Supervisor остановит Hub.
+
+Нажмите **Ctrl+C** в окне Supervisor для штатной остановки. Supervisor однократно отправляет `shutdown` коннекторам через stdin, ждёт их завершения и только затем отправляет `shutdown` Hub. Повторный Ctrl+C не запускает параллельную очистку. Если процесс не завершился в отведённое время, Supervisor сообщает об ошибке и использует `taskkill /T /F` как аварийный fallback. При неожиданном завершении Hub оставшиеся коннекторы также получают штатную команду завершения.
+
+### Ручная проверка в Windows 11
+
+Выполняйте команды из корня проекта. При использовании `.venv` активируйте его либо вызывайте `.\.venv\Scripts\python.exe` напрямую. Браузерные проверки требуют отдельной настоящей встречи и ручного входа; автоматические тесты их не заменяют.
+
+```powershell
+# A. Discord отдельно
+python scripts\supervisor.py --discord
+
+# B. Telemost отдельно
+python scripts\supervisor.py --telemost-url "https://telemost.yandex.ru/ссылка-на-встречу"
+
+# C. Discord + Telemost
+python scripts\supervisor.py --discord --telemost-url "https://telemost.yandex.ru/ссылка-на-встречу"
+
+# D. Telemost + MTS Link
+python scripts\supervisor.py --telemost-url "https://telemost.yandex.ru/ссылка-на-встречу" --mtslink-url "https://ссылка-на-встречу"
+```
+
+Для **E. Аварийное закрытие Browser Worker** запустите сценарий D, затем закройте одно окно Chromium. Убедитесь, что этот Worker не перезапустился, а оставшийся коннектор продолжает работу; закройте второе окно и проверьте остановку Hub после последнего коннектора.
+
+Для **F. Занятого порта Hub** в первом PowerShell запустите временный TCP listener:
+
+```powershell
+python -c "import socket; s=socket.socket(); s.bind(('127.0.0.1',8765)); s.listen(1); print('port is occupied'); input(); s.close()"
+```
+
+Во втором PowerShell из корня запустите `python scripts\supervisor.py --discord --port 8765`. Supervisor должен вывести ошибку с host/port и не запускать второй Hub. Остановите временный listener через Ctrl+C.
 
 ## Формат аудио и протокол
 
@@ -241,51 +331,60 @@ JSON UTF-8:        заголовок кадра
 
 ## Тестирование
 
-Установите тестовые зависимости из корня проекта:
+Установите Python-зависимость для тестов из корня проекта:
 
 ```powershell
 python -m pip install -e ".[test]"
 ```
 
-Запускайте команды из корня проекта:
+Запускайте Python- и полные Node.js-тесты из корня проекта:
 
 ```powershell
 python -m unittest discover -s tests -v
-node connectors\common\resample.test.js
-node connectors\browser\mtslink\init.test.js
-node connectors\discord\connect.test.js
+node --test connectors\common\resample.test.js connectors\common\hub_client.test.js connectors\browser\shutdown.test.js connectors\browser\mtslink\init.test.js connectors\browser\telemost\init.test.js connectors\discord\connect.test.js connectors\discord\bot.test.js
+npm test --prefix connectors\discord
 ```
 
 - Python `unittest` проверяет Hub, протокол, VAD, policies/таймауты ASR, переподключение, JSONL, обработку результатов и совместимость кадра Node → Python. Большинство сетевых сценариев используют локальный mock Deepgram.
-- `resample.test.js` проверяет преобразование PCM и разбиение на 20-мс кадры.
+- Node `--test` запускает тесты общего HubClient/wire-кода, Browser shutdown и аудиозахвата, Discord receiver и slash-command lifecycle. `npm test --prefix connectors\discord` отдельно повторяет набор Discord-тестов.
+- Корневой `connectors/package.json` содержит placeholder script, который намеренно завершается ошибкой; для полного Node-набора используйте перечисленную команду `node --test`.
 - `mtslink/init.test.js` запускает MTS INIT в тестовом VM с поддельными WebRTC/AudioContext объектами. Проверяются буферный остаток, непрерывность и независимость timestamp дорожек, а также поведение HubClient при явном и автоматическом timestamp. Это **синтетический тест**, не подключение к настоящей встрече.
 - `connect.test.js` проверяет жизненный цикл Discord-подписок и обработку PCM на поддельных receiver/decoder-потоках. Он **не** подключается к Discord.
 
-Для изменённого JavaScript можно дополнительно проверить синтаксис:
+Для проверки синтаксиса всех отслеживаемых JavaScript-файлов и компиляции всех отслеживаемых Python-файлов используйте из корня:
 
 ```powershell
-node --check connectors\browser\connect.js
-node --check connectors\browser\mtslink\init.js
-node --check connectors\discord\connect.js
+$jsFiles = git ls-files | Where-Object { $_ -like '*.js' }
+foreach ($file in $jsFiles) { node --check $file; if ($LASTEXITCODE -ne 0) { throw "node --check failed: $file" } }
+$pyFiles = git ls-files | Where-Object { $_ -like '*.py' }
+foreach ($file in $pyFiles) { python -m py_compile $file; if ($LASTEXITCODE -ne 0) { throw "py_compile failed: $file" } }
+git diff --check
 ```
+
+Для проверки локального JSONL без вывода текста транскрипций:
+
+```powershell
+python -c "import json; from pathlib import Path; p=Path('out/transcripts.jsonl'); rows=[json.loads(line) for line in p.open(encoding='utf-8')]; print(f'{len(rows)} valid JSONL records')"
+```
+
+Файл `out/transcripts.jsonl` содержит текст транскрипций и lifecycle-события. Он предназначен для локального использования и исключён из Git; перед передачей файла проверьте его содержимое и разрешение участников на обработку речи.
 
 ## Типовой сценарий запуска
 
-1. Установите зависимости и добавьте `DEEPGRAM_API_KEY` в корневой `.env`.
-2. Для MTS Link и Яндекс Телемоста в первом терминале из корня активируйте `.venv` и запустите `python -m hub --policy always`. Это настройка только текущего запуска; значение по умолчанию остаётся `on_speech`.
-3. Во втором терминале запустите нужный connector: browser connector с `--platform` и `--url` либо Discord connector с его локальным `.env`.
-4. Для MTS Link или Telemost вручную войдите во встречу в окне Chromium. Для Discord бот подключится к серверу и каналу, указанным в ENV.
-5. Говорите в встрече/канале и проверьте финальные реплики в консоли Hub и события в `out/transcripts.jsonl`.
-6. Остановите connector и Hub сочетанием **Ctrl+C** в каждом терминале.
+1. Установите зависимости, добавьте `DEEPGRAM_API_KEY` в корневой `.env` и настройте Discord `.env`, если запускаете Discord.
+2. Из корня запустите `python scripts\supervisor.py` с флагами выбранных источников (venv рекомендуется, но не обязателен). Для MTS Link и Telemost в рабочем сценарии указывайте `--policy always`; глобальное значение по умолчанию остаётся `on_speech`.
+3. Для MTS Link или Telemost вручную войдите во встречу в соответствующем окне Chromium. Для Discord бот подключится после команды `/join`.
+4. Говорите в встрече/канале и проверяйте финальные реплики в консоли Hub и события в `out/transcripts.jsonl`.
+5. Нажмите **Ctrl+C** один раз в окне Supervisor; он завершит коннекторы, затем Hub.
 
 ## Ограничения текущей реализации
 
-- Нет общего Supervisor, Web UI или отдельного общего Session Manager: Hub сам управляет потоками участников, а Hub и нужный connector запускаются вручную как отдельные процессы.
-- Discord guild и voice channel задаются фиксированными ENV при запуске. Создание/приглашение Discord-бота выполняется вне Listener.
+- Supervisor объединяет запуск и штатную остановку Hub и выбранных коннекторов, но не является Web UI или отдельным Session Manager.
+- В каждой Discord guild одновременно поддерживается одна активная голосовая сессия; канал выбирается через `/join`, отключение выполняется через `/leave`. Создание/приглашение Discord-бота выполняется вне Listener.
 - Browser Connector требует ручного входа в страницу встречи. ID браузерных участников основаны на WebRTC track ID; корректная привязка дорожки к имени человека не предоставляется, если её не отдаёт сам connector (сейчас browser connector использует только track ID).
 - Browser Connector может обработать только реально полученные входящие WebRTC-аудиодорожки; если платформа отдаёт общий микс или не создаёт аудиотрек, Listener не может самостоятельно разделить/восстановить участников.
 - MTS использует `ScriptProcessorNode` и обработку mono; автоматические тесты проверяют её на синтетических объектах, а не заменяют проверку в реальной встрече. Telemost и MTS имеют разные init-пути.
-- Discord Connector реализует приём через DAVE, но реальная совместимость голосового соединения зависит от сети и Discord voice gateway и не подтверждена тестами в репозитории.
+- Реальный приём звука Discord через DAVE уже проверен в голосовом вызове; стабильность соединения по-прежнему зависит от сети и Discord voice gateway.
 - VAD — энергетический порог, а не модель определения речи. При шуме он может открывать ASR-поток на неречевых звуках.
 - Hub связывает транскрипцию с участником/аудиодорожкой коннектора; в браузерных коннекторах это не гарантирует установление личности человека.
 
@@ -293,7 +392,11 @@ node --check connectors\discord\connect.js
 
 | Путь | Назначение |
 |---|---|
-| `hub/` | WebSocket Hub, конфигурация, потоки участников, VAD, Deepgram и output sinks |
+| `hub/__main__.py` | Точка входа `python -m hub`: CLI, загрузка `.env`, конфигурация запуска, обработка сигналов и graceful shutdown |
+| `hub/server.py` | Реализация класса `Hub`: WebSocket сервер и lifecycle потоков |
+| `hub/config.py` | Конфигурация Hub и её валидация |
+| `hub/sinks.py` | Вывод событий в консоль и append-only JSONL |
+| `hub/session.py`, `hub/vad.py`, `hub/wire.py` | Потоки участников, VAD и проверка аудиокадров |
 | `hub/asr/` | Интерфейс ASR и потоковая реализация Deepgram |
 | `connectors/common/` | Общий HubClient, wire-формат и обработка PCM |
 | `connectors/browser/` | Playwright connector для Telemost и MTS Link |
@@ -303,5 +406,6 @@ node --check connectors\discord\connect.js
 | `contract/` | JSON Schema для аудиокадров, событий жизненного цикла и транскрипций |
 | `tools/mock_deepgram.py` | Локальный mock Deepgram; генерирует условный текст, не распознаёт речь |
 | `tests/` | Python unit- и локальные Hub/ASR-протокольные тесты |
-| `docs/` | Исследовательские заметки и ручные проверки; команды в этом README соответствуют текущим entry point-ам и manifest-файлам |
+| `scripts/supervisor.py` | Единый запуск Hub и выбранных коннекторов с согласованным shutdown |
+| `docs/TECHNICAL_REPORT.md` | Актуальная архитектура, подтверждённые проверки и ограничения |
 | `spikes/` | Экспериментальные материалы; не являются обязательной частью текущего сценария запуска |

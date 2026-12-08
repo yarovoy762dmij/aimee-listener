@@ -10,7 +10,6 @@ function createHarness() {
   const contexts = [];
   const workletNodes = [];
   const intervals = [];
-  const clearedIntervals = [];
 
   class FakeTrack {
     constructor(id) {
@@ -45,7 +44,6 @@ function createHarness() {
     dispatchTrack(track) {
       this.listeners.get("track")({
         track,
-        receiver: { getStats: async () => new Map() },
         transceiver: { mid: "0" },
       });
     }
@@ -126,9 +124,6 @@ function createHarness() {
       intervals.push(interval);
       return interval;
     },
-    clearInterval(interval) {
-      clearedIntervals.push(interval);
-    },
   };
 
   vm.runInNewContext(`(${init.toString()})()`, sandbox);
@@ -144,12 +139,21 @@ function createHarness() {
     return { pc, track };
   }
 
-  return { addTrack, joined, left, pcm, contexts, workletNodes, intervals, clearedIntervals };
+  return {
+    addTrack,
+    joined,
+    left,
+    pcm,
+    contexts,
+    workletNodes,
+    intervals,
+  };
 }
 
 test("Telemost track end closes capture resources and sends participant_left once", async () => {
   const harness = createHarness();
   const { track } = await harness.addTrack("telemost-track");
+  assert.equal(harness.intervals.length, 0, "track statistics polling is disabled");
   const worklet = harness.workletNodes[0];
   const onMessage = worklet.port.onmessage;
   onMessage({ data: new Int16Array([1, 2, 3]) });
@@ -168,7 +172,6 @@ test("Telemost track end closes capture resources and sends participant_left onc
   assert.equal(worklet.port.onmessage, null);
   assert.equal(worklet.port.closed, true);
   assert.equal(worklet.disconnected, true);
-  assert.equal(harness.clearedIntervals.length, 1);
   assert.equal(harness.pcm.length, 1, "PCM forwarding stops before participant_left");
 });
 
