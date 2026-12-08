@@ -1,3 +1,5 @@
+const { createInterface } = require("node:readline");
+
 const DEFAULT_TIMEOUTS = Object.freeze({
   initialization: 5000,
   roomEnded: 5000,
@@ -62,6 +64,9 @@ function createShutdown(resources, options = {}) {
             limits.socketClose + SOCKET_CLOSE_OUTER_MARGIN_MS,
           );
         }
+        if (resources.page) {
+          await attempt("Browser page close", () => resources.page.close(), limits.contextClose);
+        }
         if (resources.context) {
           await attempt("Browser context close", () => resources.context.close(), limits.contextClose);
         }
@@ -81,11 +86,23 @@ function createShutdown(resources, options = {}) {
   };
 }
 
+function listenForShutdownCommand(input, shutdown, onError = (error) => console.error("Browser shutdown command failed", error)) {
+  const commands = createInterface({ input, crlfDelay: Infinity });
+  let requested = false;
+  commands.on("line", (line) => {
+    if (line.trim() !== "shutdown" || requested) return;
+    requested = true;
+    Promise.resolve().then(shutdown).catch(onError);
+  });
+  return commands;
+}
+
 function maximumGracefulShutdownMs(timeouts = DEFAULT_TIMEOUTS) {
   return timeouts.initialization +
     timeouts.roomEnded +
     timeouts.socketClose +
     SOCKET_CLOSE_OUTER_MARGIN_MS +
+    timeouts.contextClose +
     timeouts.contextClose +
     timeouts.browserClose;
 }
@@ -124,6 +141,7 @@ function registerUnexpectedExitHandlers({
 module.exports = {
   createShutdown,
   DEFAULT_TIMEOUTS,
+  listenForShutdownCommand,
   maximumGracefulShutdownMs,
   registerUnexpectedExitHandlers,
 };

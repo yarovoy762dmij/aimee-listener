@@ -1,7 +1,8 @@
 const assert = require("node:assert/strict");
-const { EventEmitter } = require("node:events");
+const { EventEmitter, once } = require("node:events");
+const { Readable } = require("node:stream");
 const test = require("node:test");
-const { createDiscordBot } = require("./bot");
+const { createDiscordBot, listenForShutdownCommand } = require("./bot");
 const { buildCommands } = require("./deploy-commands");
 
 class FakeClient extends EventEmitter {
@@ -31,6 +32,26 @@ function deferred() {
   });
   return { promise, resolve, reject };
 }
+
+test("Discord shutdown command runs once and EOF does not trigger shutdown", async () => {
+  let shutdownCalls = 0;
+  let resolveShutdown;
+  const shutdownRequested = new Promise((resolve) => { resolveShutdown = resolve; });
+  const commands = listenForShutdownCommand(
+    Readable.from(["ignored\n", "shutdown\n", "shutdown\n"]),
+    () => {
+      shutdownCalls++;
+      resolveShutdown();
+    },
+  );
+  await once(commands, "close");
+  await shutdownRequested;
+  assert.equal(shutdownCalls, 1);
+
+  const eofCommands = listenForShutdownCommand(Readable.from([]), () => { shutdownCalls++; });
+  await once(eofCommands, "close");
+  assert.equal(shutdownCalls, 1);
+});
 
 function makeHarness(overrides = {}) {
   const hubs = [];

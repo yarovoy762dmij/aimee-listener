@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import math
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import wave
@@ -27,6 +29,7 @@ from websockets.asyncio.client import connect  # noqa: E402
 
 from hub.asr.deepgram import DeepgramSession  # noqa: E402
 from hub.config import Config  # noqa: E402
+from hub import __main__ as hub_main  # noqa: E402
 from hub.server import Hub  # noqa: E402
 from hub.session import segment_words_by_speaker  # noqa: E402
 from hub.sinks import JsonlSink, ListSink  # noqa: E402
@@ -37,6 +40,80 @@ from connectors.file_replay import load_pcm  # noqa: E402
 
 FRAME_MS = 20
 FRAME_SAMPLES = 320
+
+
+class StdinShutdownTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shutdown_command_stops_hub_and_closes_sink(self):
+        class FakeHub:
+            def __init__(self, cfg, sink):
+                self.stopped = False
+                self.port = getattr(cfg, "port", 0)
+
+            async def start(self):
+                pass
+
+            async def stop(self):
+                self.stopped = True
+
+        class FakeSink:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        hub = FakeHub(None, None)
+        sink = FakeSink()
+        with patch.object(hub_main, "Hub", return_value=hub), patch.object(
+            hub_main, "MultiSink", return_value=sink
+        ):
+            await hub_main.amain(
+                Config(out_path=None, print_transcripts=False),
+                stdin=io.StringIO("shutdown\n"),
+            )
+
+        self.assertTrue(hub.stopped)
+        self.assertTrue(sink.closed)
+
+    async def test_stdin_eof_does_not_stop_hub(self):
+        class EofInput:
+            def __init__(self):
+                self.read = threading.Event()
+
+            def readline(self):
+                self.read.set()
+                return ""
+
+        class FakeHub:
+            def __init__(self, cfg, sink):
+                self.stopped = False
+                self.port = getattr(cfg, "port", 0)
+
+            async def start(self):
+                pass
+
+            async def stop(self):
+                self.stopped = True
+
+        sink = type("FakeSink", (), {"close": lambda self: None})()
+        hub = FakeHub(None, sink)
+        stdin = EofInput()
+        with patch.object(hub_main, "Hub", return_value=hub), patch.object(
+            hub_main, "MultiSink", return_value=sink
+        ):
+            task = asyncio.create_task(
+                hub_main.amain(Config(out_path=None, print_transcripts=False), stdin=stdin)
+            )
+            eof_read = await asyncio.wait_for(
+                asyncio.get_running_loop().run_in_executor(None, stdin.read.wait, 1),
+                timeout=2,
+            )
+            self.assertTrue(eof_read)
+            self.assertFalse(task.done())
+            self.assertFalse(hub.stopped)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
 
 
 def tone(ms: int, freq: float = 300.0, amp: int = 6000, phase0: int = 0) -> bytes:

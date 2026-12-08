@@ -4,6 +4,7 @@ const {
   ChannelType,
   PermissionFlagsBits,
 } = require("discord.js");
+const { createInterface } = require("node:readline");
 const {
   joinVoiceChannel,
   EndBehaviorType,
@@ -376,6 +377,20 @@ function createDiscordBot(options = {}) {
   };
 }
 
+function listenForShutdownCommand(input, shutdown, logger = console) {
+  const commands = createInterface({ input, crlfDelay: Infinity });
+  let requested = false;
+  commands.on("line", (line) => {
+    if (line.trim() !== "shutdown" || requested) return;
+    requested = true;
+    Promise.resolve().then(shutdown).catch((error) => {
+      logger.error("Discord shutdown command failed", error);
+      process.exitCode = 1;
+    });
+  });
+  return commands;
+}
+
 async function main() {
   const bot = createDiscordBot();
   let shuttingDown = false;
@@ -391,6 +406,7 @@ async function main() {
       process.exitCode = 1;
     }).finally(resolveShutdown);
   };
+  const shutdownCommands = listenForShutdownCommand(process.stdin, handleSignal);
   process.on("SIGINT", handleSignal);
   process.on("SIGTERM", handleSignal);
   try {
@@ -402,9 +418,10 @@ async function main() {
     await bot.shutdown().catch((cleanupError) => console.error("Discord startup cleanup failed", cleanupError));
     throw error;
   } finally {
+    shutdownCommands.close();
     process.off("SIGINT", handleSignal);
     process.off("SIGTERM", handleSignal);
   }
 }
 
-module.exports = { createDiscordBot, main };
+module.exports = { createDiscordBot, listenForShutdownCommand, main };
