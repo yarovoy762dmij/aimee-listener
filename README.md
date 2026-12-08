@@ -129,10 +129,8 @@ Discord Connector загружает переменные из файла тол
 | Переменная | Назначение | Значение по умолчанию | Обязательность | Где задаётся |
 |---|---|---|---|---|
 | `DISCORD_TOKEN` | Токен Discord-бота | Не задан | Да | `connectors/discord/.env`, шаблон [connectors/discord/.env.example](connectors/discord/.env.example) |
-| `GUILD_ID` | ID Discord-сервера | Не задан | Да | `connectors/discord/.env`, `.env.example` |
-| `VOICE_CHANNEL_ID` | ID голосового канала | Не задан | Да | `connectors/discord/.env`, `.env.example` |
-| `HUB_URL` | WebSocket URL Hub | `ws://127.0.0.1:8765` | Нет | `connectors/discord/.env`, `.env.example` |
-| `ROOM_ID` | Идентификатор комнаты в Hub | Значение `VOICE_CHANNEL_ID` | Нет | `connectors/discord/.env`, `.env.example` |
+| `DISCORD_CLIENT_ID` | ID Discord application для регистрации глобальных команд | Не задан | Да | `connectors/discord/.env`, `.env.example` |
+| `HUB_URL` | WebSocket URL Hub (`ws://` или `wss://`) | `ws://127.0.0.1:8765` | Нет | `connectors/discord/.env`, `.env.example` |
 
 **Не коммитьте реальные ключи и токены**, не вставляйте их в команды, README, issues или чаты. Корневой `.env` и `connectors/discord/.env` предназначены только для локальных секретов; `.gitignore` исключает `.env`.
 
@@ -193,23 +191,35 @@ node connect.js --platform mtslink --url "https://ссылка-на-встреч
 
 ## Запуск Discord
 
-Discord-сервер и голосовой канал выбираются **статически** переменными `GUILD_ID` и `VOICE_CHANNEL_ID`. Команд Discord для динамического выбора сервера/канала нет. Listener также не создаёт и не генерирует ссылку приглашения бота: добавьте приложение на сервер обычным способом через портал Discord Developer.
+Discord bot остаётся онлайн, но **не подключается к голосовому каналу автоматически**. После одноразовой регистрации глобальных slash-команд можно управлять отдельными голосовыми сессиями для разных серверов:
 
-1. Создайте Discord application и bot, добавьте его на нужный сервер с разрешениями как минимум для просмотра канала и подключения к голосовому каналу.
-2. Скопируйте шаблон, если локального `.env` ещё нет, и заполните `DISCORD_TOKEN`, `GUILD_ID`, `VOICE_CHANNEL_ID`:
+- `/join channel:<voice channel>` подключает bot к обычному голосовому каналу текущего сервера. Вызывающему нужны `Manage Channels`; bot нужны `View Channel` и `Connect`.
+- `/leave` завершает только голосовую сессию текущего сервера и также требует `Manage Channels`.
+- `/status` показывает состояние текущего сервера (`disconnected`, `connecting`, `connected` или `stopping`) и имя канала, если bot подключён. Команда доступна всем участникам сервера.
+
+Каждый сервер имеет независимую сессию и Hub room. Повторный `/join` в том же канале не создаёт вторую сессию; выбор другого канала сначала завершает прежнюю сессию этого сервера. Другие серверы при этом не затрагиваются.
+
+1. Создайте Discord application и bot. Приглашайте приложение на сервера со scopes `bot` и `applications.commands`; включите bot permissions `View Channel` и `Connect`. Для управления сессиями участнику нужны `Manage Channels`.
+2. Скопируйте шаблон, если локального `.env` ещё нет, и заполните `DISCORD_TOKEN`, `DISCORD_CLIENT_ID` и `HUB_URL`:
 
    ```powershell
    Set-Location connectors\discord
    if (-not (Test-Path .env)) { Copy-Item .env.example .env }
    ```
 
-3. Из `connectors/discord` запустите:
+3. Один раз зарегистрируйте глобальные slash-команды:
 
    ```powershell
-   node --env-file=.env connect.js
+   npm run deploy-commands
    ```
 
-В коде запрашиваются Gateway intents `Guilds` и `GuildVoiceStates`. Бот подключается к указанному каналу с выключенным собственным микрофоном (`selfMute: true`) и включённым приёмом голоса (`selfDeaf: false`), затем подписывается на дорожки говорящих. Приём Discord audio через DAVE реализован с `@discordjs/voice`, но комментарий в исходнике отмечает, что его работа не подтверждена реальным тестом на Discord-сервере; автоматические тесты коннектора используют синтетические потоки.
+4. Запустите bot из `connectors/discord`:
+
+   ```powershell
+   npm start
+   ```
+
+Команды регистрируются отдельно и не разворачиваются при каждом запуске bot. Gateway intents: `Guilds` и `GuildVoiceStates`. После `/join` bot подключается с выключенным собственным микрофоном (`selfMute: true`), но с включённым приёмом голоса (`selfDeaf: false`), и использует DAVE encryption. Фактический приём Discord audio через DAVE всё ещё требует проверки в настоящем голосовом вызове; автоматические тесты используют mock-соединения и синтетические аудиопотоки.
 
 ## Формат аудио и протокол
 

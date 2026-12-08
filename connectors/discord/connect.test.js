@@ -1,19 +1,9 @@
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
-const Module = require("node:module");
 const { PassThrough } = require("node:stream");
 const test = require("node:test");
 
-const connectPath = require.resolve("./connect");
-const originalLoad = Module._load;
-Module._load = function (request, parent, isMain) {
-  if (request === "../common/hub_client" && parent.filename === connectPath) {
-    return { HubClient: class HubClient {} };
-  }
-  return originalLoad.call(this, request, parent, isMain);
-};
-const { attachReceiver, participants } = require("./connect");
-Module._load = originalLoad;
+const { attachReceiver } = require("./connect");
 
 const prism = require("prism-media");
 const OriginalDecoder = prism.opus.Decoder;
@@ -42,9 +32,9 @@ class FakeReceiver {
 }
 
 function createContext({ fetchMember } = {}) {
-  participants.clear();
   const receiver = new FakeReceiver();
   const voiceCache = new Map([["speaker", { channelId: "voice" }]]);
+  const participantCache = new Map();
   const guild = {
     voiceStates: { cache: voiceCache },
     members: {
@@ -71,8 +61,8 @@ function createContext({ fetchMember } = {}) {
   };
   const conn = { joinConfig: { channelId: "voice" }, receiver };
   const client = { user: { id: "bot" } };
-  const state = attachReceiver(conn, hub, client, guild);
-  return { receiver, voiceCache, guild, hub, state };
+  const state = attachReceiver(conn, hub, client, guild, participantCache);
+  return { receiver, voiceCache, guild, hub, state, participantCache };
 }
 
 function startSpeaking(receiver, userId = "speaker") {
@@ -117,7 +107,7 @@ test("leaving during participant resolution invalidates the pending pipeline", a
   assert.equal(context.state.activePipelines.has("speaker"), false);
   assert.equal(context.hub.joined.length, 0);
   assert.equal(context.hub.left.length, 0);
-  assert.equal(participants.has("speaker"), false);
+  assert.equal(context.participantCache.has("speaker"), false);
 });
 
 test("initial PCM is buffered until participant resolution and joined event", async () => {
@@ -290,4 +280,80 @@ test("decoder data emitted after participantLeft is not forwarded", async () => 
   assert.equal(context.hub.frames.length, sentBeforeLeave);
   assert.equal(pipeline.opus.destroyed, true);
   assert.equal(pipeline.dec.destroyed, true);
+});
+
+test("participant display-name caches are isolated between guild sessions", async () => {
+  const guildA = createContext({
+    fetchMember: async () => ({ displayName: "Alice A", user: { username: "alice" } }),
+  });
+  const guildB = createContext({
+    fetchMember: async () => ({ displayName: "Alice B", user: { username: "alice" } }),
+  });
+
+  startSpeaking(guildA.receiver);
+  startSpeaking(guildB.receiver);
+  await flushEvents();
+
+  assert.equal(guildA.hub.joined[0].id, "speaker");
+  assert.equal(guildB.hub.joined[0].id, "speaker");
+  assert.equal(guildA.hub.joined[0].name, "Alice A");
+  assert.equal(guildB.hub.joined[0].name, "Alice B");
+  assert.notStrictEqual(guildA.participantCache, guildB.participantCache);
+  guildA.state.close();
+  guildB.state.close();
+});
+
+test("receiver close cleans every participant pipeline and permanently stops audio", async () => {
+  const context = createContext();
+  context.voiceCache.set("speaker-2", { channelId: "voice" });
+
+  startSpeaking(context.receiver, "speaker");
+  startSpeaking(context.receiver, "speaker-2");
+  await flushEvents();
+
+  assert.equal(context.state.activePipelines.size, 2);
+  assert.equal(context.hub.joined.length, 2);
+  assert.deepEqual(
+    context.hub.joined.map((participant) => participant.id).sort(),
+    ["speaker", "speaker-2"],
+  );
+  assert.equal(context.receiver.subscribeCount, 2);
+
+  const pipelines = [...context.state.activePipelines.values()];
+  for (const pipeline of pipelines) pipeline.dec.write(pcmChunk());
+  await flushEvents();
+  assert.equal(context.hub.frames.length, 2);
+  assert.equal(context.state.leftover48.size, 2);
+  assert.equal(context.state.leftover16.size, 2);
+  assert.equal(context.participantCache.size, 2);
+
+  context.state.close();
+  await flushEvents();
+
+  assert.equal(context.hub.left.length, 2);
+  assert.deepEqual(
+    context.hub.left.map((participant) => participant.id).sort(),
+    ["speaker", "speaker-2"],
+  );
+  assert.equal(context.state.activePipelines.size, 0);
+  assert.equal(context.state.joined.size, 0);
+  assert.equal(context.state.leftover48.size, 0);
+  assert.equal(context.state.leftover16.size, 0);
+  assert.equal(context.participantCache.size, 0);
+  for (const pipeline of pipelines) {
+    assert.equal(pipeline.opus.destroyed, true);
+    assert.equal(pipeline.dec.destroyed, true);
+  }
+
+  const framesAfterClose = context.hub.frames.length;
+  for (const pipeline of pipelines) pipeline.dec.emit("data", pcmChunk());
+  startSpeaking(context.receiver, "speaker");
+  startSpeaking(context.receiver, "speaker-2");
+  context.state.close();
+  await flushEvents();
+
+  assert.equal(context.hub.frames.length, framesAfterClose);
+  assert.equal(context.hub.left.length, 2);
+  assert.equal(context.state.activePipelines.size, 0);
+  assert.equal(context.receiver.subscribeCount, 2);
 });

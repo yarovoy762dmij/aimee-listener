@@ -4,41 +4,17 @@
 //   cd connectors/discord && npm install
 //   скопируйте .env.example → .env (токен не в чат и не в git)
 //   хаб уже запущен: python -m hub ...
-//   node --env-file=.env connect.js
-const { Client, GatewayIntentBits } = require("discord.js");
-const {
-  joinVoiceChannel,
-  EndBehaviorType,
-  VoiceConnectionStatus,
-  entersState,
-  generateDependencyReport,
-} = require("@discordjs/voice");
+//   npm run deploy-commands (один раз), затем npm start
+const { EndBehaviorType } = require("@discordjs/voice");
 const prism = require("prism-media");
-const { HubClient } = require("../common/hub_client");
 const { stereo48kToMono16k, splitFrames } = require("../common/resample");
 
-const { DISCORD_TOKEN, GUILD_ID, VOICE_CHANNEL_ID } = process.env;
-const HUB_URL = process.env.HUB_URL || "ws://127.0.0.1:8765";
-const ROOM_ID = process.env.ROOM_ID || VOICE_CHANNEL_ID;
 const MAX_PENDING_PCM_FRAMES = 100;
 const SUBSCRIPTION_CLOSE_TIMEOUT_MS = 2000;
 const SUBSCRIPTION_CLOSE_POLL_MS = 25;
 
-if (require.main === module) {
-  if (!DISCORD_TOKEN || !GUILD_ID || !VOICE_CHANNEL_ID) {
-    console.error("Нужны DISCORD_TOKEN, GUILD_ID, VOICE_CHANNEL_ID в окружении или .env");
-    process.exit(1);
-  }
-  main().catch((e) => {
-    console.error(e);
-    process.exit(1);
-  });
-}
-
-const participants = new Map(); // userId -> { id, name, id_source }
-
-async function resolveParticipant(client, guild, userId, shouldCache = () => true) {
-  let p = participants.get(userId);
+async function resolveParticipant(client, guild, userId, participantCache = new Map(), shouldCache = () => true) {
+  let p = participantCache.get(userId);
   if (p) return p;
   let name = userId;
   try {
@@ -53,15 +29,16 @@ async function resolveParticipant(client, guild, userId, shouldCache = () => tru
     }
   }
   p = { id: userId, name, id_source: "platform_user_id" };
-  if (shouldCache()) participants.set(userId, p);
+  if (shouldCache()) participantCache.set(userId, p);
   return p;
 }
 
-function attachReceiver(conn, hub, client, guild) {
+function attachReceiver(conn, hub, client, guild, participantCache = new Map()) {
   const leftover48 = new Map();
   const leftover16 = new Map();
   const joined = new Set();
   const activePipelines = new Map();
+  let closed = false;
 
   const isCurrentPipeline = (userId, pipeline) =>
     !pipeline.closed && activePipelines.get(userId) === pipeline;
@@ -125,7 +102,7 @@ function attachReceiver(conn, hub, client, guild) {
   const leaveParticipant = (userId) => {
     const pipeline = activePipelines.get(userId);
     const wasJoined = joined.delete(userId);
-    const participant = pipeline?.participant || participants.get(userId);
+    const participant = pipeline?.participant || participantCache.get(userId);
 
     if (pipeline) cleanupPipeline(userId, pipeline, true);
     else {
@@ -134,12 +111,12 @@ function attachReceiver(conn, hub, client, guild) {
     }
 
     if (wasJoined && participant) hub.participantLeft(participant);
-    if (participant && participants.get(userId) === participant) participants.delete(userId);
+    if (participant && participantCache.get(userId) === participant) participantCache.delete(userId);
     return wasJoined;
   };
 
   conn.receiver.speaking.on("start", (userId) => {
-    if (userId === client.user.id) return;
+    if (closed || userId === client.user.id) return;
     if (activePipelines.has(userId)) return;
 
     const pipeline = {
@@ -293,6 +270,7 @@ function attachReceiver(conn, hub, client, guild) {
       client,
       guild,
       userId,
+      participantCache,
       () => isCurrentPipeline(userId, pipeline) && isInVoiceChannel(userId),
     )
       .then((participant) => {
@@ -309,73 +287,27 @@ function attachReceiver(conn, hub, client, guild) {
       });
   });
 
-  return { joined, activePipelines, leftover48, leftover16, leaveParticipant };
-}
-
-async function main() {
-  console.log(generateDependencyReport());
-  const hub = new HubClient({ url: HUB_URL, platform: "discord", roomId: ROOM_ID });
-  await hub.connect();
-  hub.status("bot_connecting");
-  console.log("хаб:", HUB_URL);
-
-  const client = new Client({
-    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
-  });
-
-  client.once("clientReady", async () => {
-    const guild = await client.guilds.fetch(GUILD_ID);
-    const conn = joinVoiceChannel({
-      channelId: VOICE_CHANNEL_ID,
-      guildId: GUILD_ID,
-      adapterCreator: guild.voiceAdapterCreator,
-      selfDeaf: false,
-      selfMute: true,
-      daveEncryption: true,
-    });
-    conn.on("stateChange", (a, b) => {
-      console.log("голос:", a.status, "->", b.status, b.closeCode ? `код ${b.closeCode}` : "");
-      if (b.closeCode === 4017) console.error("4017: клиент без DAVE, Discord закрыл соединение");
-    });
-    conn.on("error", (e) => console.error("ошибка голоса:", e.message));
-    try {
-      await entersState(conn, VoiceConnectionStatus.Ready, 30_000);
-    } catch {
-      console.error("Не удалось войти в Ready за 30 с (сеть, VPN, код 4017?)");
-      process.exit(2);
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    for (const userId of new Set([...joined, ...activePipelines.keys()])) {
+      leaveParticipant(userId);
     }
-    hub.status("bot_in_call");
-    const receiver = attachReceiver(conn, hub, client, guild);
-    console.log("бот в канале, микрофон выключен, слушаем");
+    participantCache.clear();
+  };
 
-    client.on("voiceStateUpdate", (prev, next) => {
-      if (next.guild.id !== GUILD_ID) return;
-      const id = next.id;
-      if (id === client.user.id) return;
-      const wasHere = prev.channelId === VOICE_CHANNEL_ID;
-      const isHere = next.channelId === VOICE_CHANNEL_ID;
-      if (wasHere && !isHere) {
-        receiver.leaveParticipant(id);
-        console.log("вышел:", id);
-      }
-    });
-
-    const shutdown = async () => {
-      hub.roomEnded();
-      conn.destroy();
-      hub.close();
-      await client.destroy();
-      process.exit(0);
-    };
-    process.on("SIGINT", shutdown);
-    process.on("SIGTERM", shutdown);
-  });
-
-  await client.login(DISCORD_TOKEN);
+  return { joined, activePipelines, leftover48, leftover16, leaveParticipant, close };
 }
 
 module.exports = {
   attachReceiver,
   resolveParticipant,
-  participants,
 };
+
+// bot.js imports attachReceiver from this module, so exports must exist before startup loads bot.js.
+if (require.main === module) {
+  require("./bot").main().catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}
