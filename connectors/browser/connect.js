@@ -184,10 +184,6 @@ async function main() {
       }
     });
 
-    await page.exposeFunction("__onStats", (record) => {
-      console.log("статистика трека:", JSON.stringify(record));
-    });
-
     await page.addInitScript(pageInit);
     await page.goto(url);
     if (shuttingDown) return;
