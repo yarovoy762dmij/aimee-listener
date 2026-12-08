@@ -656,6 +656,17 @@ class SupervisorNodeEnvironmentTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SupervisorAddressTests(unittest.TestCase):
+    def test_hub_command_runs_python_unbuffered(self):
+        supervisor = Supervisor(
+            Config(host="127.0.0.1", port=8765, policy="on_speech"),
+            [],
+            check_dependencies=False,
+        )
+
+        command = supervisor._hub_command()
+
+        self.assertEqual(command[:4], [sys.executable, "-u", "-m", "hub"])
+
     def test_existing_env_loader_and_config_precede_cli_overrides(self):
         events = []
         args = Namespace(host="0.0.0.0", port=9000, policy="always")

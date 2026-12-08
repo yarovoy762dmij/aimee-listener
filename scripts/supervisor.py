@@ -349,6 +349,7 @@ class Supervisor:
     def _hub_command(self) -> list[str]:
         return [
             sys.executable,
+            "-u",
             "-m",
             "hub",
             "--host",

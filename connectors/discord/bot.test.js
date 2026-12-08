@@ -159,24 +159,32 @@ function makeHarness(overrides = {}) {
 
   function interaction(commandName, guildId, selectedChannel) {
     return {
+      id: `interaction-${commandName}-${guildId || "dm"}`,
+      createdTimestamp: Date.now(),
       commandName,
       guildId,
       guild: guildId ? guild(guildId) : null,
       replies: [],
       edited: [],
       deferred: false,
+      replied: false,
+      deferCalls: 0,
       memberPermissions: { has: (permission) => permission === "manage" },
       options: { getChannel: () => selectedChannel },
       isChatInputCommand: () => true,
       async reply(payload) {
         this.replies.push(payload);
+        this.replied = true;
       },
       async deferReply(payload) {
-        this.deferred = true;
+        this.deferCalls++;
         this.deferPayload = payload;
+        if (overrides.deferReply) await overrides.deferReply(this, payload);
+        this.deferred = true;
       },
       async editReply(payload) {
         this.edited.push(payload);
+        if (overrides.editReply) await overrides.editReply(this, payload);
       },
     };
   }
@@ -240,7 +248,32 @@ test("/join starts the selected guild session and preserves voice options", asyn
     daveEncryption: true,
   });
   assert.equal(interaction.deferred, true);
+  assert.equal(interaction.deferCalls, 1);
+  assert.deepEqual(interaction.deferPayload, { ephemeral: true });
+  assert.equal(interaction.replies.length, 0);
   assert.match(interaction.edited[0].content, /Voice A/);
+});
+
+test("interaction is deferred before command validation or handler work", async () => {
+  const harness = makeHarness();
+  const channel = harness.channel("guild-a", "voice-a");
+  const interaction = harness.interaction("join", "guild-a", channel);
+  const order = [];
+  interaction.deferReply = async function deferReply(payload) {
+    this.deferCalls++;
+    this.deferPayload = payload;
+    this.deferred = true;
+    order.push("defer");
+  };
+  interaction.options.getChannel = () => {
+    order.push("handler");
+    return channel;
+  };
+
+  await harness.bot.handleInteraction(interaction);
+
+  assert.deepEqual(order, ["defer", "handler"]);
+  assert.equal(interaction.deferCalls, 1);
 });
 
 test("/join on the current channel reuses its session", async () => {
@@ -315,6 +348,10 @@ test("/leave only removes the session for the invoking guild", async () => {
   assert.equal(harness.bot.sessions.has("guild-b"), true);
   assert.equal(harness.connections[0].destroyCalls, 1);
   assert.equal(harness.connections[1].destroyCalls, 0);
+  assert.equal(interaction.deferCalls, 1);
+  assert.deepEqual(interaction.deferPayload, { ephemeral: true });
+  assert.equal(interaction.replies.length, 0);
+  assert.match(interaction.edited[0].content, /отключён/);
 });
 
 test("/status reports the state and channel for its own guild", async () => {
@@ -324,8 +361,84 @@ test("/status reports the state and channel for its own guild", async () => {
 
   await harness.bot.handleInteraction(interaction);
 
-  assert.match(interaction.replies[0].content, /connected/);
-  assert.match(interaction.replies[0].content, /Voice A/);
+  assert.equal(interaction.deferCalls, 1);
+  assert.equal(interaction.replies.length, 0);
+  assert.match(interaction.edited[0].content, /connected/);
+  assert.match(interaction.edited[0].content, /Voice A/);
+});
+
+test("failed deferReply logs diagnostics and does not send another response", async () => {
+  const harness = makeHarness();
+  const interaction = harness.interaction("join", "guild-a", harness.channel("guild-a", "voice-a"));
+  interaction.createdTimestamp = Date.now() - 5000;
+  interaction.deferReply = async function deferReply() {
+    this.deferCalls++;
+    throw Object.assign(new Error("Unknown interaction"), { code: 10062 });
+  };
+
+  await harness.bot.handleInteraction(interaction);
+
+  assert.equal(interaction.deferCalls, 1);
+  assert.equal(interaction.deferred, false);
+  assert.equal(interaction.replies.length, 0);
+  assert.equal(interaction.edited.length, 0);
+  const diagnostic = harness.calls.errors.find(
+    ([message]) => message === "Discord interaction deferReply failed",
+  )[1];
+  assert.equal(diagnostic.interactionId, interaction.id);
+  assert.equal(diagnostic.commandName, "join");
+  assert.equal(diagnostic.createdTimestamp, interaction.createdTimestamp);
+  assert.ok(diagnostic.ageMsAtReceipt >= 5000);
+  assert.equal(diagnostic.code, 10062);
+});
+
+test("command execution failure after deferReply is reported through editReply", async () => {
+  const harness = makeHarness();
+  const interaction = harness.interaction("join", "guild-a", harness.channel("guild-a", "voice-a"));
+  interaction.options.getChannel = () => {
+    throw new Error("invalid command options");
+  };
+
+  await harness.bot.handleInteraction(interaction);
+
+  assert.equal(interaction.deferCalls, 1);
+  assert.equal(interaction.replies.length, 0);
+  assert.match(interaction.edited[0].content, /внутренней ошибки/);
+});
+
+test("editReply API errors are caught instead of escaping the interaction handler", async () => {
+  const harness = makeHarness();
+  const interaction = harness.interaction("status", "guild-a");
+  interaction.editReply = async function editReply() {
+    this.edited.push({ content: "attempted" });
+    throw Object.assign(new Error("Unknown interaction"), { code: 10062 });
+  };
+
+  await assert.doesNotReject(harness.bot.handleInteraction(interaction));
+
+  assert.equal(interaction.deferCalls, 1);
+  assert.equal(interaction.replies.length, 0);
+  assert.ok(harness.calls.errors.some(
+    ([message, details]) => message === "Discord interaction response failed" && details.code === 10062,
+  ));
+});
+
+test("bot handles the next command after an interaction defer failure", async () => {
+  const harness = makeHarness();
+  const failed = harness.interaction("join", "guild-a", harness.channel("guild-a", "voice-a"));
+  failed.deferReply = async function deferReply() {
+    this.deferCalls++;
+    throw Object.assign(new Error("Unknown interaction"), { code: 10062 });
+  };
+  await harness.bot.handleInteraction(failed);
+
+  const next = harness.interaction("status", "guild-a");
+  await harness.bot.handleInteraction(next);
+
+  assert.equal(failed.replies.length, 0);
+  assert.equal(failed.edited.length, 0);
+  assert.equal(next.deferCalls, 1);
+  assert.match(next.edited[0].content, /Состояние: disconnected/);
 });
 
 test("Hub connection failure removes the partial session without joining voice", async () => {
@@ -452,11 +565,14 @@ test("DM commands and channels without ManageChannels are rejected ephemerally",
   const harness = makeHarness();
   const dm = harness.interaction("status", null);
   await harness.bot.handleInteraction(dm);
-  assert.match(dm.replies[0].content, /только на сервере/);
+  assert.equal(dm.deferCalls, 1);
+  assert.deepEqual(dm.deferPayload, { ephemeral: true });
+  assert.match(dm.edited[0].content, /только на сервере/);
 
   const denied = harness.interaction("join", "guild-a", harness.channel("guild-a", "voice-a"));
   denied.memberPermissions = { has: () => false };
   await harness.bot.handleInteraction(denied);
-  assert.match(denied.replies[0].content, /Manage Channels/);
+  assert.equal(denied.deferCalls, 1);
+  assert.match(denied.edited[0].content, /Manage Channels/);
   assert.equal(harness.hubs.length, 0);
 });

@@ -78,11 +78,24 @@ function createDiscordBot(options = {}) {
     });
   }
 
-  async function sendReply(interaction, content, edit = false) {
-    if (edit && typeof interaction.editReply === "function") {
-      return interaction.editReply({ content });
+  function interactionErrorCode(error) {
+    return (error && (error.code ?? (error.rawError && error.rawError.code))) ?? null;
+  }
+
+  async function sendReply(interaction, content) {
+    try {
+      if (interaction.deferred || interaction.replied) {
+        await interaction.editReply({ content });
+      } else {
+        await interaction.reply({ content, ephemeral: true });
+      }
+    } catch (error) {
+      logger.error("Discord interaction response failed", {
+        interactionId: interaction.id,
+        commandName: interaction.commandName,
+        code: interactionErrorCode(error),
+      });
     }
-    return interaction.reply({ content, ephemeral: true });
   }
 
   function hasPermission(memberPermissions, permission) {
@@ -239,17 +252,16 @@ function createDiscordBot(options = {}) {
       return;
     }
 
-    await interaction.deferReply({ ephemeral: true });
     try {
       const result = await joinGuild(interaction.guild, channel);
       if (result.alreadyConnected) {
-        await sendReply(interaction, `Бот уже подключён к каналу «${channel.name}».`, true);
+        await sendReply(interaction, `Бот уже подключён к каналу «${channel.name}».`);
       } else {
-        await sendReply(interaction, `Бот подключён к каналу «${channel.name}».`, true);
+        await sendReply(interaction, `Бот подключён к каналу «${channel.name}».`);
       }
     } catch (error) {
       logger.error("Discord join failed", interaction.guildId, error);
-      await sendReply(interaction, `Не удалось подключиться к каналу «${channel.name}»: ${error.message}`, true);
+      await sendReply(interaction, `Не удалось подключиться к каналу «${channel.name}»: ${error.message}`);
     }
   }
 
@@ -263,17 +275,15 @@ function createDiscordBot(options = {}) {
       return;
     }
 
-    await interaction.deferReply({ ephemeral: true });
     try {
       const left = await leaveGuild(interaction.guildId);
       await sendReply(
         interaction,
         left ? "Бот отключён от голосового канала." : "В этом сервере нет активной голосовой сессии.",
-        true,
       );
     } catch (error) {
       logger.error("Discord leave failed", interaction.guildId, error);
-      await sendReply(interaction, `Не удалось завершить голосовую сессию: ${error.message}`, true);
+      await sendReply(interaction, `Не удалось завершить голосовую сессию: ${error.message}`);
     }
   }
 
@@ -291,17 +301,31 @@ function createDiscordBot(options = {}) {
 
   async function onInteraction(interaction) {
     if (!interaction.isChatInputCommand || !interaction.isChatInputCommand()) return;
+
+    const receivedAt = Date.now();
+    try {
+      await interaction.deferReply({ ephemeral: true });
+    } catch (error) {
+      const createdTimestamp = interaction.createdTimestamp ?? null;
+      logger.error("Discord interaction deferReply failed", {
+        interactionId: interaction.id,
+        commandName: interaction.commandName,
+        createdTimestamp,
+        ageMsAtReceipt: Number.isFinite(createdTimestamp)
+          ? receivedAt - createdTimestamp
+          : null,
+        code: interactionErrorCode(error),
+      });
+      return;
+    }
+
     try {
       if (interaction.commandName === "join") await handleJoin(interaction);
       else if (interaction.commandName === "leave") await handleLeave(interaction);
       else if (interaction.commandName === "status") await handleStatus(interaction);
     } catch (error) {
       logger.error("Discord interaction failed", error);
-      if (!interaction.replied && !interaction.deferred) {
-        await sendReply(interaction, "Не удалось выполнить команду из-за внутренней ошибки.");
-      } else if (interaction.deferred) {
-        await sendReply(interaction, "Не удалось выполнить команду из-за внутренней ошибки.", true);
-      }
+      await sendReply(interaction, "Не удалось выполнить команду из-за внутренней ошибки.");
     }
   }
 
